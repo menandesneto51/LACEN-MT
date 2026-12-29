@@ -33,4 +33,6 @@ schtasks /Create /TN "LACEN_ETL_DW_diario" /SC DAILY /ST 06:30 ^
   /RL HIGHEST
 ```
 
+A primeira execução desta versão relê o GAL desde 2024 e demora mais: rode à mão antes de reativar a tarefa.
+
 Validação após cada run: `saida_pipeline\validacao_etl_dw_ultimo.txt` (`se_esperada` vs `se_usada`, `sources_extracted`).

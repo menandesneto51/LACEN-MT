@@ -13,10 +13,10 @@
 - SINAN sem carga do agravo na SE.
 
 ## Tarefas
-- [ ] 1. `etl/epi_week.py`: `date_to_epi`, `inicio_se`, `fim_se`, `semanas_no_ano`, `shift_se`, `series_to_epi`, `iso_para_se`, `sql_epi_exprs`; trocar todos os usos ISO.
-- [ ] 2. `lacen_resultado.py`: `classificar_resultado(campos) -> positivo|negativo|indeterminado`; usar em marcadores, ETL e pipeline.
-- [ ] 3. `lacen_municipios.py`: `canonico`, `eh_mt`, `separar_mt`; aplicar na integração e na leitura do painel.
-- [ ] 4. `lacen_sinan.py`: disponibilidade por agravo e SE; aplicar em divergência, indicadores e alerta.
-- [ ] 5. `ml/`: painel com calendário completo, rótulos, divisão treino/validação/teste, critério de publicação.
-- [ ] 6. `lacen_qualidade.py` + bloqueio nos três scripts de envio; ETL com `--desde-ano`.
-- [ ] 7. Painel: aviso de dados anteriores à correção; README; CI; verificação completa.
+- [x] 1. `etl/epi_week.py`: `date_to_epi`, `inicio_se`, `fim_se`, `semanas_no_ano`, `shift_se`, `series_to_epi`, `iso_para_se`, `sql_epi_exprs`; trocar todos os usos ISO.
+- [x] 2. `lacen_resultado.py`: `classificar_resultado(campos) -> positivo|negativo|indeterminado`; usar em marcadores, ETL e pipeline.
+- [x] 3. `lacen_municipios.py`: `canonico`, `eh_mt`, `separar_mt`; aplicar na integração e na leitura do painel.
+- [x] 4. `lacen_sinan.py`: disponibilidade por agravo e SE; aplicar em divergência, indicadores e alerta.
+- [x] 5. `ml/`: painel com calendário completo, rótulos, divisão treino/validação/teste, critério de publicação.
+- [x] 6. `lacen_qualidade.py` + bloqueio nos três scripts de envio; ETL com `--desde-ano`.
+- [x] 7. Painel: aviso de dados anteriores à correção; README; CI; verificação completa.

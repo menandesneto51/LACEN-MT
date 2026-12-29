@@ -27,7 +27,12 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from etl.calendario import ARQUIVOS, converter_iso, eh_oficial
+from etl.epi_week import inicio_se
 from lacen_auth import auth_sidebar_status, require_auth
+from lacen_municipios import sem_municipios_de_fora
+from lacen_qualidade import avaliar as avaliar_qualidade
+from lacen_sinan import Cobertura
 from lacen_theme import footer_institucional, hero, inject_theme, meta_bar
 
 
@@ -295,14 +300,14 @@ def format_num(x, digits: int = 2) -> str:
         return str(x)
 
 
-def iso_monday(year: int, week: int) -> Optional[date]:
+def inicio_semana(year: int, week: int) -> Optional[date]:
     try:
-        return date.fromisocalendar(int(year), int(week), 1)
+        return inicio_se(int(year), int(week))
     except Exception:
         return None
 
 
-def iso_week_label(year: object, week: object) -> str:
+def rotulo_semana(year: object, week: object) -> str:
     if pd.isna(year) or pd.isna(week):
         return "NA"
     try:
@@ -550,6 +555,43 @@ def top_targets_by_volume(
 # Carga e harmonização
 # =============================================================================
 
+# Avaliadas com o método antigo (desfecho futuro desconhecido contado como zero).
+PREVISOES_ANTIGAS = {
+    "ml_risco_predito.csv", "ml_silencio_predito.csv", "ml_backtest_summary.csv",
+    "ml_pressao_rede_predito.csv", "ml_pressao_rede_familia_predito.csv", "ml_pressao_rede_backtest.csv",
+}
+
+
+def _corrigir_tabela(folder: str, filename: str, df: pd.DataFrame) -> pd.DataFrame:
+    """Põe a tabela na SE oficial, só com municípios de MT e sem zero onde o SINAN não tem carga."""
+    oficial = eh_oficial(folder)
+    if not oficial and filename in PREVISOES_ANTIGAS:
+        return df.iloc[:0]
+    convertida = eh_oficial(folder, filename) if filename in ARQUIVOS else oficial
+    if not convertida:
+        for ano, semana in {
+            ARQUIVOS.get(filename, ("epi_year", "epi_week")), ("forecast_epi_year", "forecast_epi_week")
+        }:
+            if {ano, semana} <= set(df.columns):
+                df = converter_iso(df, ano, semana)
+    if "municipio" in df.columns:
+        df = sem_municipios_de_fora(df)
+    if filename == CORE_FILES["weekly"] and "sinan_disponivel" not in df.columns:
+        cobertura = Cobertura(_load_one_table(folder, OPTIONAL_FILES["sinan_weekly"]))
+        chaves = list(zip(df["target"], df["epi_year"], df["epi_week"]))
+        tem = {k: pd.notna(k[1]) and pd.notna(k[2]) and cobertura.disponivel(*k) for k in set(chaves)}
+        df = df.assign(sinan_disponivel=[tem[k] for k in chaves])
+        if "notificacoes" in df.columns:
+            df["notificacoes"] = to_num(df["notificacoes"]).where(df["sinan_disponivel"])
+    return df
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def _diagnostico(folder: str) -> tuple[list[str], list[str]]:
+    q = avaliar_qualidade(folder)
+    return q.motivos, q.avisos
+
+
 @st.cache_data(show_spinner=False)
 def _load_one_table(folder: str, filename: str) -> Optional[pd.DataFrame]:
     base = Path(folder)
@@ -558,9 +600,10 @@ def _load_one_table(folder: str, filename: str) -> Optional[pd.DataFrame]:
     if not p.exists() and not pq.exists():
         return None
     try:
-        return read_table_resilient(p)
+        df = read_table_resilient(p)
     except Exception:
         return None
+    return _corrigir_tabela(folder, filename, df)
 
 
 @st.cache_data(show_spinner=False)
@@ -688,8 +731,8 @@ def harmonize_weekly(df: pd.DataFrame) -> pd.DataFrame:
 
     df["epi_year"] = to_num(df["epi_year"])
     df["epi_week"] = to_num(df["epi_week"])
-    df["periodo"] = [iso_week_label(y, w) for y, w in zip(df["epi_year"], df["epi_week"])]
-    df["periodo_data"] = [iso_monday(y, w) for y, w in zip(df["epi_year"], df["epi_week"])]
+    df["periodo"] = [rotulo_semana(y, w) for y, w in zip(df["epi_year"], df["epi_week"])]
+    df["periodo_data"] = [inicio_semana(y, w) for y, w in zip(df["epi_year"], df["epi_week"])]
     df["target"] = df["target"].astype(str)
     return df
 
@@ -846,6 +889,11 @@ def build_period_analysis(
         if c in out.columns:
             out[c] = out[c].fillna(0)
 
+    # Sem carga do SINAN no período, notificação é desconhecida, não zero.
+    com_sinan = current.loc[current["sinan_disponivel"].eq(True), "target"].unique()
+    sem_sinan = ~out["target"].isin(com_sinan)
+    out.loc[sem_sinan, "notificacoes_periodo"] = np.nan
+
     # Completa população com qualquer registro conhecido.
     pop = df.groupby(group_cols, as_index=False).agg(populacao=("populacao", "max"))
     out = out.merge(pop, on=group_cols, how="left")
@@ -859,6 +907,7 @@ def build_period_analysis(
     out["delta_positivos_abs"] = out["positivos_periodo"].fillna(0) - out["positivos_base"].fillna(0)
     out["delta_positividade_pp"] = out["positividade_periodo"].fillna(0) - out["positividade_base"].fillna(0)
     out["delta_notificacoes_abs"] = out["notificacoes_periodo"].fillna(0) - out["notificacoes_base"].fillna(0)
+    out.loc[sem_sinan, "delta_notificacoes_abs"] = np.nan
     out["delta_notificacoes_pct"] = safe_div(out["delta_notificacoes_abs"], out["notificacoes_base"].replace(0, np.nan))
 
     out["incidencia_periodo_100k"] = np.where(out["populacao"] > 0, out["notificacoes_periodo"] / out["populacao"] * 100000, np.nan)
@@ -966,7 +1015,7 @@ def enrich_period_projection(period_df: pd.DataFrame, horizon_days: int, week_st
     out["positividade_projetada_proximos_dias"] = pos_proj
     out["projecao_positivos_proximos_dias"] = (out["projecao_solicitacoes_proximos_dias"] * pos_proj).round(1)
 
-    start = iso_monday(analysis_year, week_end)
+    start = inicio_semana(analysis_year, week_end)
     if start is not None:
         next_start = start + timedelta(days=7)
         next_end = next_start + timedelta(days=horizon_days - 1)
@@ -1711,6 +1760,13 @@ meta_bar(
     fonte="LACEN/GAL · SINAN · SIM · CNES · clima · território",
     status="OK" if not missing else "ATENÇÃO",
 )
+_motivos, _avisos = _diagnostico(folder)
+if _motivos:
+    st.warning("**Interprete com cautela.** " + " ".join(_motivos))
+if _avisos:
+    with st.expander(f"Avisos sobre os dados ({len(_avisos)})"):
+        for _a in _avisos:
+            st.markdown(f"- {_a}")
 wf = weekly[weekly["target"].isin(selected_targets)].copy()
 if selected_muns:
     wf = wf[wf["municipio"].isin(selected_muns)]
@@ -3181,7 +3237,8 @@ elif modulo == "Integração epidemiológica":
 
             i1, i2, i3, i4 = st.columns(4)
             i1.metric("Exames LACEN (Observado)", format_int(exames))
-            i2.metric("Notificações SINAN (Observado)", format_int(notif))
+            sem_sinan = "notificacoes_periodo" in period_df.columns and period_df["notificacoes_periodo"].isna().all()
+            i2.metric("Notificações SINAN (Observado)", "Indisponível" if sem_sinan and not notif else format_int(notif))
             i3.metric("Óbitos SIM (Observado)", format_int(obitos) if sim_ok else "—")
             i4.metric("Exames / notificação (Derivado)", format_num(safe_div(exames, notif)) if notif else "—")
             if not sim_ok:
@@ -3430,7 +3487,7 @@ elif modulo == "Integração epidemiológica":
             if wc:
                 cw["epi_week"] = to_num(cw[wc])
             if yc and wc:
-                cw["periodo"] = [iso_week_label(y, w) for y, w in zip(cw["epi_year"], cw["epi_week"])]
+                cw["periodo"] = [rotulo_semana(y, w) for y, w in zip(cw["epi_year"], cw["epi_week"])]
             numeric_climate_cols = []
             for c in cw.columns:
                 if norm_key(c) in {"municipio", "epi_year", "epi_week", "ano", "semana", "periodo"}:
@@ -3610,14 +3667,14 @@ elif modulo == "Predição e alertas":
             alto_r = int(df_ml_risco["faixa_predita"].astype(str).isin(["alto", "muito_alto"]).sum()) if not df_ml_risco.empty and "faixa_predita" in df_ml_risco.columns else 0
             k3.metric("Risco alto/muito alto (Predito)", format_int(alto_r))
             crit_s = int((df_ml_silencio.get("faixa_silencio_predita", pd.Series(dtype=str)).astype(str) == "silencio_critico").sum()) if not df_ml_silencio.empty else 0
-            k4.metric("Silêncio crítico predito", format_int(crit_s))
+            k4.metric("Silêncio crítico predito", "Suspenso" if df_ml_silencio.empty else format_int(crit_s))
 
             if not df_ml_backtest.empty:
-                st.markdown("##### Backtest temporal (alerta SE t → confirmação SE t+1)")
+                st.markdown("##### Desempenho das previsões em semanas que o modelo não viu")
                 bt = df_ml_backtest.copy()
                 show_table(
                     bt[[c for c in [
-                        "modelo", "escopo", "status", "metodo", "threshold", "auc", "confirmacao",
+                        "modelo", "escopo", "publicado", "motivo", "status", "metodo", "threshold", "auc", "confirmacao",
                         "precision_at_20", "precision_at_50", "precision", "recall", "brier",
                         "n", "n_alerta_emitido", "n_confirmado", "n_train_weeks", "n_test_weeks",
                     ] if c in bt.columns]],
@@ -3685,7 +3742,9 @@ elif modulo == "Predição e alertas":
             with c_a:
                 st.markdown("##### Risco predito (top 20)")
                 if df_ml_risco.empty:
-                    st.caption("Sem `ml_risco_predito.csv`.")
+                    st.caption(
+                        "Sem previsão publicada: o modelo ainda não passou no teste de desempenho com a base atual."
+                    )
                 else:
                     rr = df_ml_risco.copy()
                     if selected_targets and "target" in rr.columns:
@@ -3725,7 +3784,10 @@ elif modulo == "Predição e alertas":
             with c_b:
                 st.markdown("##### Silêncio predito (top 20)")
                 if df_ml_silencio.empty:
-                    st.caption("Sem `ml_silencio_predito.csv`.")
+                    st.caption(
+                        "Previsão de silêncio suspensa. O silêncio já observado está na lista de "
+                        "municípios silenciosos."
+                    )
                 else:
                     ss = df_ml_silencio.copy()
                     if selected_targets and "target" in ss.columns:
@@ -3784,7 +3846,7 @@ elif modulo == "Predição e alertas":
                 incidencia_100k=("incidencia_100k", "mean"),
             )
             agg_hist["positividade"] = safe_div(agg_hist["positives"], agg_hist["tests"])
-            agg_hist["periodo_data"] = [iso_monday(y, w) for y, w in zip(agg_hist["epi_year"], agg_hist["epi_week"])]
+            agg_hist["periodo_data"] = [inicio_semana(y, w) for y, w in zip(agg_hist["epi_year"], agg_hist["epi_week"])]
 
             fig = px.line(
                 agg_hist.sort_values(["target", "periodo_data"]),
@@ -3831,7 +3893,7 @@ elif modulo == "Predição e alertas":
                 if "target" in fc.columns and chosen_hist_targets:
                     fc = fc[fc["target"].isin(chosen_hist_targets)]
                 if {"epi_year", "epi_week"}.issubset(fc.columns):
-                    fc["periodo"] = [iso_week_label(y, w) for y, w in zip(fc["epi_year"], fc["epi_week"])]
+                    fc["periodo"] = [rotulo_semana(y, w) for y, w in zip(fc["epi_year"], fc["epi_week"])]
                 else:
                     fc["periodo"] = np.arange(len(fc)).astype(str)
                 fig = px.line(

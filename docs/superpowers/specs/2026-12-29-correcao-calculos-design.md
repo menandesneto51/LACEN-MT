@@ -32,6 +32,6 @@ antiga e fica registrado como aproximado. Nunca se misturam os dois calendários
 
 ## Bloqueio do envio
 
-Bloqueia: calendário antigo; GAL com mais de 2 SE de atraso; positividade das últimas 8 SE abaixo de 25%
+Bloqueia: calendário antigo; GAL com mais de 2 SE de atraso; positividade das últimas 8 SE abaixo de 10%
 da referência histórica. Avisa sem bloquear: SINAN atrasado; agravo com muitos exames e nenhum positivo.
 Uma pessoa pode liberar com `--forcar-envio`.

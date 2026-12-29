@@ -24,12 +24,29 @@ python -m streamlit run lacen_dashboard_integrado_total.py
 Primeira aba: **Sobre o sistema** (explicação, cálculos, KPIs do filtro lateral e atalhos de navegação). Demais módulos: Visão executiva, Vigilância laboratorial, Territórios prioritários, Integração epidemiológica, Predição e alertas, Dados e qualidade.
 
 ## ETL DW + SE real
-A base semanal (`integrated_weekly_surveillance`) e os alertas devem refletir a **semana epidemiológica do calendário** (última SE ISO completa vs `hoje`), não um recorte antigo preso em SE20/SE21.
+A base semanal (`integrated_weekly_surveillance`) e os alertas devem refletir a **semana epidemiológica do calendário** (última SE completa vs `hoje`, no calendário oficial do Ministério da Saúde: domingo a sábado), não um recorte antigo preso em SE20/SE21.
 
 ```bat
 rodar_etl_dw.bat
 .\.venv\Scripts\python.exe -m etl.run_etl_dw
 .\.venv\Scripts\python.exe -m etl.run_etl_dw --allow-local-fallback
+```
+
+Na primeira execução com esta versão o ETL relê o GAL desde 2024, porque os positivos daquele período foram contados errado, e guarda os arquivos anteriores em `saida_pipeline/backup_iso/`. Para refazer outro período: `--desde-ano 2025`. Textos de resultado que a regra não reconhece saem em `saida_pipeline/staging_dw/resultados_nao_lidos.csv`.
+
+### Regras de cálculo
+- **Resultado:** uma única leitura (`lacen_resultado.py`) em todo o sistema.
+- **SINAN:** semana sem carga aparece como indisponível, nunca como zero, e não gera cobrança a município.
+- **Municípios:** só os 142 de MT entram em rankings e alertas; os demais ficam em `exames_fora_mt.csv`.
+- **Previsões:** só são publicadas quando passam no teste com semanas que o modelo não viu (AUC ≥ 0,70 e melhor que repetir a média recente). O resultado fica em `ml_backtest_summary.csv`. A previsão de silêncio está suspensa.
+
+### Verificação antes do envio
+`python lacen_qualidade.py` diz se a base está apta. Os scripts de alerta fazem a mesma verificação e não enviam se a base estiver no calendário antigo, se o GAL tiver mais de 2 semanas de atraso ou se a positividade despencar. Depois de conferir os números, uma pessoa pode liberar com `--forcar-envio`.
+
+### Testes
+```bat
+python -m pip install pytest
+python -m pytest tests
 ```
 
 Fluxo: extrai `dbo.VW_GAL` (e inventaria VW_SINAN/LACEN/SIM/IndicaSUS/SISREG/SIH/SIA se existirem) → staging em `saida_pipeline/staging_dw/` → atualiza weekly → rede/emergência/ML → `ml.mirror_dw` → CIEVS dry-run → `saida_pipeline/validacao_etl_dw_ultimo.txt` (`hoje`, `se_esperada`, `se_usada`, `atraso_se`).
