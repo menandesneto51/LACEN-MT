@@ -10,6 +10,8 @@ from typing import Any, Optional
 
 import pandas as pd
 
+from etl.epi_week import date_to_epi, inicio_se, sql_epi_exprs
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # Colunas típicas de dbo.VW_GAL (espelho do export GAL LACEN MT)
@@ -361,7 +363,7 @@ def extract_vw_gal_weekly_agg(
     schema: str = "dbo",
     view: str = "VW_GAL",
 ) -> pd.DataFrame:
-    """Agrega volume/positivos por SE×município×agravo no próprio DW (leve)."""
+    """Agrupa no DW os exames por SE×município×agravo×exame×texto de resultado."""
     from lacen_dw import read_sql
 
     from etl.epi_week import gal_se_date_is_solicitacao, pick_gal_se_date_col
@@ -397,61 +399,53 @@ def extract_vw_gal_weekly_agg(
         (c for c in ("Agravo_Requisicao", "Agravo_Gal", "Exame") if c in cols),
         None,
     )
-    exame_expr = "Exame" if "Exame" in cols else "NULL"
     status_expr = "Status_Exame" if "Status_Exame" in cols else "NULL"
 
-    result_bits = []
-    for c in (
-        "Campo_Resultado_1", "Campo_Resultado_2", "Campo_Resultado_3",
-        "Campo_Resultado_4", "Campo_Resultado_5", "Campo_Resultado_6",
-        "Observacao_Resultado",
-    ):
-        if c in cols:
-            result_bits.append(f"ISNULL(CAST([{c}] AS NVARCHAR(4000)), '')")
-    concat_expr = " + ' ' + ".join(result_bits) if result_bits else "''"
+    def _texto(col: str | None) -> str:
+        return f"LOWER(LTRIM(RTRIM(CAST([{col}] AS NVARCHAR(400)))))" if col in cols else "N''"
 
-    agravo_sql = f"[{agravo_col}]" if agravo_col else "N''"
-    days = max(7, int(weeks_back) * 7 + 14)
+    # O DW só agrupa os textos distintos; quem lê o resultado é `lacen_resultado`.
+    campos = [
+        f"ISNULL(LTRIM(RTRIM(CAST([Campo_Resultado_{i}] AS NVARCHAR(400)))), N'')"
+        for i in range(1, 7) if f"Campo_Resultado_{i}" in cols
+    ]
+    juntos = " + N'|' + ".join(campos) if campos else "N''"
+    if "Observacao_Resultado" in cols:
+        vazio = " + ".join(campos) if campos else "N''"
+        juntos = (
+            f"CASE WHEN {vazio} = N'' "
+            f"THEN ISNULL(CAST([Observacao_Resultado] AS NVARCHAR(400)), N'') ELSE {juntos} END"
+        )
 
-    # isoyear exige SQL Server 2022+; fórmula YEAR(DATEADD(day, 26-iso_week, d))
-    # é compatível com versões anteriores e alinha ao isocalendar() Python.
-    d = f"CAST([{date_col}] AS date)"
-    epi_year_expr = f"YEAR(DATEADD(day, 26 - DATEPART(iso_week, {d}), {d}))"
-    epi_week_expr = f"DATEPART(iso_week, {d})"
+    # A janela abre no domingo: SE parcial substituiria a semana inteira na publicação.
+    inicio = inicio_se(*date_to_epi(date.today() - timedelta(weeks=max(1, int(weeks_back)))))
+    ano_sql, se_sql = sql_epi_exprs(f"CAST([{date_col}] AS date)")
 
     sql = f"""
-    SELECT
-      {epi_year_expr} AS epi_year,
-      {epi_week_expr} AS epi_week,
-      UPPER(LTRIM(RTRIM([{mun_col}]))) AS municipio,
-      LOWER(LTRIM(RTRIM(CAST({agravo_sql} AS NVARCHAR(400))))) AS agravo_raw,
-      LOWER(LTRIM(RTRIM(CAST({exame_expr} AS NVARCHAR(400))))) AS exame_raw,
-      COUNT_BIG(*) AS n_registros,
-      SUM(CASE
-            WHEN {concat_expr} LIKE N'%positiv%' THEN 1
-            WHEN {concat_expr} LIKE N'%reagent%' AND {concat_expr} NOT LIKE N'%nao reagent%'
-                 AND {concat_expr} NOT LIKE N'%não reagent%' THEN 1
-            ELSE 0
-          END) AS n_positivos_proxy,
-      SUM(CASE
-            WHEN LOWER(ISNULL(CAST({status_expr} AS NVARCHAR(200)), '')) LIKE N'%liberad%' THEN 1
-            ELSE 0
-          END) AS n_liberados,
-      MIN(CAST([{date_col}] AS date)) AS dt_min,
-      MAX(CAST([{date_col}] AS date)) AS dt_max
-    FROM [{schema}].[{view}]
-    WHERE [{date_col}] IS NOT NULL
-      AND CAST([{date_col}] AS date) >= DATEADD(day, -{days}, CAST(GETDATE() AS date))
-      AND CAST([{date_col}] AS date) <= CAST(GETDATE() AS date)
-      AND LTRIM(RTRIM([{mun_col}])) <> ''
-    GROUP BY
-      {epi_year_expr},
-      {epi_week_expr},
-      UPPER(LTRIM(RTRIM([{mun_col}]))),
-      LOWER(LTRIM(RTRIM(CAST({agravo_sql} AS NVARCHAR(400))))),
-      LOWER(LTRIM(RTRIM(CAST({exame_expr} AS NVARCHAR(400)))))
+    WITH base AS (
+      SELECT
+        {ano_sql} AS epi_year,
+        {se_sql} AS epi_week,
+        UPPER(LTRIM(RTRIM([{mun_col}]))) AS municipio,
+        {_texto(agravo_col)} AS agravo_raw,
+        {_texto("Exame")} AS exame_raw,
+        {_texto("Metodologia")} AS metodologia_raw,
+        {juntos} AS resultado,
+        CASE WHEN LOWER(ISNULL(CAST({status_expr} AS NVARCHAR(200)), '')) LIKE N'%liberad%'
+             THEN 1 ELSE 0 END AS liberado
+      FROM [{schema}].[{view}]
+      WHERE [{date_col}] IS NOT NULL
+        AND CAST([{date_col}] AS date) >= '{inicio:%Y%m%d}'
+        AND CAST([{date_col}] AS date) <= CAST(GETDATE() AS date)
+        AND LTRIM(RTRIM([{mun_col}])) <> ''
+    )
+    SELECT epi_year, epi_week, municipio, agravo_raw, exame_raw, metodologia_raw, resultado,
+           COUNT_BIG(*) AS n_registros,
+           SUM(liberado) AS n_liberados
+    FROM base
+    GROUP BY epi_year, epi_week, municipio, agravo_raw, exame_raw, metodologia_raw, resultado
     """
-    _log(f"[DW] Agregando {schema}.{view} (últimos ~{weeks_back} SE)…")
+    _log(f"[DW] Agregando {schema}.{view} desde {inicio:%d/%m/%Y}…")
     return read_sql(mode, queryable, sql)
 
 
@@ -747,8 +741,7 @@ def extract_sih_mun_cid_agg(
     )
     fam_expr = _cid_familia_case_sql(cid_norm)
     d = f"({date_expr})"
-    epi_year = f"YEAR(DATEADD(day, 26 - DATEPART(iso_week, {d}), {d}))"
-    epi_week = f"DATEPART(iso_week, {d})"
+    epi_year, epi_week = sql_epi_exprs(d)
     sql = f"""
     SELECT
       {epi_year} AS epi_year,
@@ -903,9 +896,9 @@ def aggregate_internacao_from_sample(df: pd.DataFrame) -> pd.DataFrame:
     work = work.dropna(subset=["_dt"])
     if work.empty:
         return pd.DataFrame()
-    iso = work["_dt"].apply(lambda d: d.isocalendar())
-    work["epi_year"] = [x[0] for x in iso]
-    work["epi_week"] = [x[1] for x in iso]
+    epi = [date_to_epi(d) for d in work["_dt"]]
+    work["epi_year"] = [x[0] for x in epi]
+    work["epi_week"] = [x[1] for x in epi]
     work["municipio"] = work[mun_col].astype(str).str.upper().str.strip()
     work["cid_familia"] = work[cid_col].map(cid_to_familia)
     work = work.dropna(subset=["cid_familia"])
@@ -1157,9 +1150,14 @@ def run_extract(
                 f"Objetos: {sorted(names)[:40]}"
             )
 
-        weekly = extract_vw_gal_weekly_agg(
+        from etl.build_weekly_from_gal import resumir_resultados, textos_nao_lidos
+
+        bruto = extract_vw_gal_weekly_agg(
             mode, queryable, weeks_back=weeks_back, view=gal_view
         )
+        nao_lidos = textos_nao_lidos(bruto)
+        nao_lidos.to_csv(stage / "resultados_nao_lidos.csv", index=False, encoding="utf-8-sig")
+        weekly = resumir_resultados(bruto)
         wpath = stage / "vw_gal_weekly_agg.parquet"
         cpath = stage / "vw_gal_weekly_agg.csv"
         weekly.to_parquet(wpath, index=False)
@@ -1173,7 +1171,8 @@ def run_extract(
                 f"{int(weekly.loc[weekly['epi_year'] == weekly['epi_year'].max(), 'epi_week'].max()):02d}"
             )
             meta["exames_proxy"] = int(pd.to_numeric(weekly["n_registros"], errors="coerce").fillna(0).sum())
-            meta["positivos_proxy"] = int(pd.to_numeric(weekly["n_positivos_proxy"], errors="coerce").fillna(0).sum())
+            meta["positivos"] = int(weekly["n_positivos"].sum())
+            meta["sem_conclusao"] = int(weekly["n_sem_conclusao"].sum())
 
         micro = extract_vw_gal_micro_sample(
             mode, queryable, days_back=micro_days, view=gal_view

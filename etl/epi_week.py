@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Semana epidemiológica (ISO / alinhada ao pipeline LACEN e DATEPART iso_week no DW).
+"""Semana epidemiológica oficial (Ministério da Saúde) — fonte única do sistema.
 
-Convenção do sistema: `datetime.isocalendar()` (segunda–domingo), igual a
-`DATEPART(iso_week, …)` e ISO-year via `YEAR(DATEADD(day, 26 - iso_week, d))`
-(compatível com SQL Server anterior a 2022; `DATEPART(isoyear,…)` só existe no 2022+).
+A SE vai de **domingo a sábado** e pertence ao ano que contém a sua quarta-feira
+(equivale a dizer que a SE 1 é a primeira com ao menos quatro dias em janeiro).
+Não usar `isocalendar()` nem `DATEPART(iso_week, …)`: a semana ISO começa na
+segunda e, em anos como 2026, tem numeração uma unidade à frente da oficial.
+
 A SE de referência operacional é a **última semana completa** relativa a `hoje`
 (a semana corrente ainda em curso não é tratada como “atual” sem banner).
 
@@ -14,6 +16,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from typing import Iterable, Optional, Tuple, Union
+
+import pandas as pd
 
 DateLike = Union[date, datetime, None]
 
@@ -58,11 +62,67 @@ def _as_date(d: DateLike = None) -> date:
     return d
 
 
+def _inicio_semana(d: date) -> date:
+    """Domingo que abre a semana de `d`."""
+    return d - timedelta(days=d.isoweekday() % 7)
+
+
 def date_to_epi(d: DateLike = None) -> Tuple[int, int]:
-    """Retorna (ano_se, semana_epidemiologica) ISO para a data."""
-    dd = _as_date(d)
-    iso = dd.isocalendar()
-    return int(iso.year), int(iso.week)
+    """Retorna (ano_se, semana_epidemiologica) oficial para a data."""
+    quarta = _inicio_semana(_as_date(d)) + timedelta(days=3)
+    return quarta.year, (quarta.timetuple().tm_yday - 1) // 7 + 1
+
+
+def inicio_se(ano: int, semana: int) -> date:
+    """Domingo de abertura da SE (4 de janeiro sempre cai na SE 1)."""
+    return _inicio_semana(date(int(ano), 1, 4)) + timedelta(weeks=int(semana) - 1)
+
+
+def fim_se(ano: int, semana: int) -> date:
+    """Sábado de encerramento da SE."""
+    return inicio_se(ano, semana) + timedelta(days=6)
+
+
+def semanas_no_ano(ano: int) -> int:
+    """52 ou 53, conforme o calendário oficial."""
+    return (inicio_se(int(ano) + 1, 1) - inicio_se(ano, 1)).days // 7
+
+
+def shift_se(ano: int, semana: int, delta: int) -> Tuple[int, int]:
+    """Soma `delta` semanas, respeitando anos de 52 e de 53 semanas."""
+    return date_to_epi(inicio_se(ano, semana) + timedelta(weeks=int(delta)))
+
+
+def series_to_epi(datas: pd.Series) -> pd.DataFrame:
+    """Versão vetorizada: DataFrame com `year` e `week` (Int64) no índice original."""
+    dt = pd.to_datetime(datas, errors="coerce")
+    if getattr(dt.dt, "tz", None) is not None:
+        dt = dt.dt.tz_localize(None)
+    dt = dt.dt.normalize()
+    quarta = dt + pd.to_timedelta(3 - (dt.dt.day_of_week + 1) % 7, unit="D")
+    return pd.DataFrame({
+        "year": quarta.dt.year.astype("Int64"),
+        "week": ((quarta.dt.day_of_year - 1) // 7 + 1).astype("Int64"),
+    }, index=dt.index)
+
+
+def iso_para_se(ano_iso: int, semana_iso: int) -> Tuple[int, int]:
+    """SE oficial que contém 6 dos 7 dias (segunda a sábado) de uma semana ISO.
+
+    Só para converter agregados antigos cuja data original não existe mais.
+    """
+    return date_to_epi(date.fromisocalendar(int(ano_iso), int(semana_iso), 1))
+
+
+def sql_epi_exprs(data_sql: str) -> Tuple[str, str]:
+    """Expressões T-SQL (ano, semana) da SE oficial, independentes de DATEFIRST.
+
+    31/12/1899 foi um domingo: contar dias a partir dele acha o início da semana.
+    """
+    quarta = (
+        f"DATEADD(day, (DATEDIFF(day, '18991231', {data_sql}) / 7) * 7 + 3, '18991231')"
+    )
+    return f"YEAR({quarta})", f"((DATEPART(dayofyear, {quarta}) - 1) / 7 + 1)"
 
 
 def ano_se(d: DateLike = None) -> int:
@@ -74,14 +134,8 @@ def semana_epidemiologica(d: DateLike = None) -> int:
 
 
 def semana_completa_mais_recente(hoje: DateLike = None) -> Tuple[int, int]:
-    """Última SE ISO já encerrada antes de `hoje`.
-
-    Ex.: se hoje cai no meio (ou no domingo) da SE W, a referência é W−1.
-    """
-    dd = _as_date(hoje)
-    # isoweekday: seg=1 … dom=7 → voltar ao domingo anterior = fim da SE anterior
-    ref = dd - timedelta(days=dd.isoweekday())
-    return date_to_epi(ref)
+    """Última SE já encerrada antes de `hoje` (o sábado ainda pertence à SE em curso)."""
+    return date_to_epi(_inicio_semana(_as_date(hoje)) - timedelta(days=1))
 
 
 def format_se(ano: int, semana: int) -> str:
@@ -100,14 +154,9 @@ def atraso_semanas(
     """Diferença em semanas (esperada − usada). Positivo = dados atrasados."""
     y0, w0 = se_esperada
     y1, w1 = se_usada
-    # Conversão grosseira via ordinal ISO (bom o bastante para flag operacional)
-    d0 = date.fromisocalendar(int(y0), int(w0), 1)
-    d1 = date.fromisocalendar(int(y1), int(w1), 1)
-    return int((d0 - d1).days // 7)
+    return (inicio_se(y0, w0) - inicio_se(y1, w1)).days // 7
 
 
 def atraso_dias_desde_fim_se(ano: int, semana: int, hoje: DateLike = None) -> int:
-    """Dias desde o domingo (fim) da SE usada até `hoje`."""
-    dd = _as_date(hoje)
-    fim = date.fromisocalendar(int(ano), int(semana), 7)  # domingo ISO
-    return max(0, (dd - fim).days)
+    """Dias desde o sábado (fim) da SE usada até `hoje`."""
+    return max(0, (_as_date(hoje) - fim_se(ano, semana)).days)

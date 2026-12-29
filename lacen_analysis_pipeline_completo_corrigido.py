@@ -46,6 +46,8 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from etl.epi_week import series_to_epi, shift_se
+
 # -----------------------------------------------------------------------------
 # Configuração geral
 # -----------------------------------------------------------------------------
@@ -431,7 +433,7 @@ def normalize_chunk(df: pd.DataFrame, municipality_source: str) -> pd.DataFrame:
         return pd.DataFrame()
 
     df["year"] = df["event_date"].dt.year.astype(int)
-    iso = df["event_date"].dt.isocalendar()
+    iso = series_to_epi(df["event_date"])
     df["epi_year"] = iso["year"].astype(int)
     df["epi_week"] = iso["week"].astype(int)
     df["municipio_analitico"] = pick_municipality(df, municipality_source)
@@ -718,9 +720,9 @@ def build_arb_case_level(df: pd.DataFrame, agudos_only: bool = True) -> Tuple[pd
     if "event_date" in cases.columns:
         cases["ano"] = pd.to_datetime(cases["event_date"], errors="coerce").dt.year
         cases["mes"] = pd.to_datetime(cases["event_date"], errors="coerce").dt.month
-        epi = pd.to_datetime(cases["event_date"], errors="coerce").dt.isocalendar()
-        cases["epi_year"] = epi.year.astype("Int64")
-        cases["epi_week"] = epi.week.astype("Int64")
+        epi = series_to_epi(cases["event_date"])
+        cases["epi_year"] = epi["year"]
+        cases["epi_week"] = epi["week"]
 
     sort_cols_cases = [c for c in ["ano", "mes", "municipio", "target", "event_date", "requisicao"] if c in cases.columns]
     if sort_cols_cases:
@@ -958,10 +960,7 @@ def create_forecast(weekly_tests: pd.DataFrame, horizon: int) -> pd.DataFrame:
             hist_by_week[int(r.epi_week)].append(float(r.tests))
         year, week = last_year, last_week
         for step in range(1, horizon + 1):
-            week += 1
-            if week > 53:
-                week = 1
-                year += 1
+            year, week = shift_se(year, week, 1)
             seasonal = hist_by_week.get(week, [])
             seasonal_median = float(np.median(seasonal)) if seasonal else np.nan
             recent_median = float(np.median(recent[-4:])) if recent else np.nan

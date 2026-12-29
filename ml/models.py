@@ -17,13 +17,9 @@ def _sigmoid(x: np.ndarray | pd.Series) -> np.ndarray:
 
 
 def _advance_epiweek(year: int, week: int, steps: int = 1) -> tuple[int, int]:
-    y, w = int(year), int(week)
-    for _ in range(steps):
-        w += 1
-        if w > 53:
-            w = 1
-            y += 1
-    return y, w
+    from etl.epi_week import shift_se
+
+    return shift_se(year, week, steps)
 
 
 def forecast_demanda(weekly: pd.DataFrame, horizon: int = 4) -> pd.DataFrame:

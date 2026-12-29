@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from etl.epi_week import shift_se
+
 ROOT = Path(__file__).resolve().parent
 
 
@@ -148,10 +150,7 @@ def _future_outcomes(
     rows = []
     y, w = int(year), int(week)
     for _ in range(horizon):
-        w += 1
-        if w > 53:
-            w = 1
-            y += 1
+        y, w = shift_se(y, w, 1)
         sub = vol[(vol["municipio"] == municipio) & (vol["epi_year"] == y) & (vol["epi_week"] == w)]
         if not sub.empty:
             rows.append(sub.iloc[0])

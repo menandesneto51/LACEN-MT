@@ -9,7 +9,16 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from etl.epi_week import date_to_epi, format_se, semana_completa_mais_recente
+from etl.calendario import aproximado_ate, migrar_arquivos, registrar
+from etl.epi_week import (
+    date_to_epi,
+    format_se,
+    semana_completa_mais_recente,
+    series_to_epi,
+    shift_se,
+)
+from lacen_municipios import canonico
+from lacen_resultado import classificar_resultado
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,40 +59,79 @@ def infer_target(agravo: object, exame: object = "") -> str:
     return blob[:80] if blob else "nao_classificado"
 
 
-def weekly_from_dw_agg(agg: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Converte agregação SQL DW → weekly_tests + positivity."""
-    if agg is None or agg.empty:
-        empty_t = pd.DataFrame(columns=["epi_year", "epi_week", "target", "municipio", "tests"])
-        empty_p = pd.DataFrame(columns=[
-            "epi_year", "epi_week", "target", "municipio", "tests", "positives", "negatives", "positivity",
-        ])
-        return empty_t, empty_p
+def _exame_conta_positividade(exame: str, metodologia: str, agravo: str) -> bool:
+    """Falso só quando a regra do marcador diz que ele não indica infecção (ex.: anti-HBs)."""
+    from lacen_agente_marcadores import classificar_exame
 
+    c = classificar_exame(exame, metodologia=metodologia, agravo=agravo)
+    return c.conta_positividade_agregada or c.marcador == "nao_mapeado"
+
+
+def resumir_resultados(bruto: pd.DataFrame) -> pd.DataFrame:
+    """Classifica os textos de resultado agrupados pelo DW e soma por SE×município×exame.
+
+    Entrada: uma linha por texto distinto, com `resultado` (campos separados por '|')
+    e `n_registros`. Saída: `n_positivos`, `n_negativos` e `n_sem_conclusao`.
+    """
+    df = bruto.copy()
+    for c in ("agravo_raw", "exame_raw", "metodologia_raw", "resultado"):
+        df[c] = df[c].fillna("").astype(str) if c in df.columns else ""
+    for c in ("n_registros", "n_liberados"):
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int) if c in df.columns else 0
+
+    df["leitura"] = df["resultado"].map({t: classificar_resultado([t]) for t in df["resultado"].unique()})
+    chave = ["exame_raw", "metodologia_raw", "agravo_raw"]
+    exames = df[chave].drop_duplicates()
+    exames["conta"] = [_exame_conta_positividade(*t) for t in exames.itertuples(index=False)]
+    df = df.merge(exames, on=chave, how="left")
+
+    n = df["n_registros"]
+    df["n_positivos"] = n.where(df["leitura"].eq("positivo") & df["conta"], 0)
+    df["n_negativos"] = n.where(df["leitura"].eq("negativo") & df["conta"], 0)
+    df["n_sem_conclusao"] = n.where(df["leitura"].eq("indeterminado"), 0)
+    somas = {c: (c, "sum") for c in (
+        "n_registros", "n_positivos", "n_negativos", "n_sem_conclusao", "n_liberados",
+    )}
+    return df.groupby(
+        ["epi_year", "epi_week", "municipio", "agravo_raw", "exame_raw"], as_index=False
+    ).agg(**somas)
+
+
+def textos_nao_lidos(bruto: pd.DataFrame, top: int = 200) -> pd.DataFrame:
+    """Textos preenchidos que a regra não reconhece — para revisão da equipe."""
+    df = bruto[["exame_raw", "resultado", "n_registros"]].copy()
+    df["resultado"] = df["resultado"].fillna("").astype(str).str.strip("| ")
+    df = df[df["resultado"].ne("")]
+    df = df[[classificar_resultado([t]) == "indeterminado" for t in df["resultado"]]]
+    return (
+        df.groupby(["exame_raw", "resultado"], as_index=False)["n_registros"].sum()
+        .sort_values("n_registros", ascending=False).head(top)
+    )
+
+
+_CHAVE = ["epi_year", "epi_week", "target", "municipio"]
+
+
+def _montar_semanal(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    pos = df.groupby(_CHAVE, as_index=False)[["tests", "positives", "negatives"]].sum()
+    pos["positivity"] = np.where(pos["tests"] > 0, pos["positives"] / pos["tests"], np.nan)
+    return pos[_CHAVE + ["tests"]].copy(), pos
+
+
+def weekly_from_dw_agg(agg: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Converte a agregação do DW → weekly_tests + positivity."""
+    if agg is None or agg.empty:
+        return _montar_semanal(pd.DataFrame(columns=_CHAVE + ["tests", "positives", "negatives"]))
     df = agg.copy()
-    df["municipio"] = df["municipio"].astype(str).str.strip().str.upper()
+    df["municipio"] = df["municipio"].map(canonico)
     df["epi_year"] = pd.to_numeric(df["epi_year"], errors="coerce")
     df["epi_week"] = pd.to_numeric(df["epi_week"], errors="coerce")
-    df = df.dropna(subset=["epi_year", "epi_week", "municipio"])
-    df["epi_year"] = df["epi_year"].astype(int)
-    df["epi_week"] = df["epi_week"].astype(int)
-    df["target"] = [
-        infer_target(a, e)
-        for a, e in zip(df.get("agravo_raw", ""), df.get("exame_raw", ""))
-    ]
-    df["tests"] = pd.to_numeric(df.get("n_registros"), errors="coerce").fillna(0).astype(int)
-    df["positives"] = pd.to_numeric(df.get("n_positivos_proxy"), errors="coerce").fillna(0).astype(int)
-
-    tests = (
-        df.groupby(["epi_year", "epi_week", "target", "municipio"], as_index=False)
-        .agg(tests=("tests", "sum"))
-    )
-    pos = (
-        df.groupby(["epi_year", "epi_week", "target", "municipio"], as_index=False)
-        .agg(tests=("tests", "sum"), positives=("positives", "sum"))
-    )
-    pos["negatives"] = (pos["tests"] - pos["positives"]).clip(lower=0)
-    pos["positivity"] = np.where(pos["tests"] > 0, pos["positives"] / pos["tests"], np.nan)
-    return tests, pos
+    df = df.dropna(subset=["epi_year", "epi_week"])
+    df = df[df["municipio"].ne("")].astype({"epi_year": int, "epi_week": int})
+    df["target"] = [infer_target(a, e) for a, e in zip(df["agravo_raw"], df["exame_raw"])]
+    return _montar_semanal(df.rename(columns={
+        "n_registros": "tests", "n_positivos": "positives", "n_negativos": "negatives",
+    }))
 
 
 def weekly_from_local_gal(
@@ -116,7 +164,8 @@ def weekly_from_local_gal(
     mun_col = pick("Municipio_Residencia_Paciente", "Municipio_Solicitante")
     agravo_col = pick("Agravo_Requisicao", "Agravo_Gal")
     exame_col = pick("Exame")
-    r1 = pick("Campo_Resultado_1")
+    met_col = pick("Metodologia")
+    res_cols = [c for c in (f"Campo_Resultado_{i}" for i in range(1, 7)) if c in cols]
     if not date_col or not mun_col:
         raise ValueError(f"Colunas insuficientes em {gal_path.name}")
     if not gal_se_date_is_solicitacao(date_col):
@@ -127,105 +176,73 @@ def weekly_from_local_gal(
     else:
         print(f"[SE] weekly local ancorada em {date_col}", flush=True)
 
-    usecols = [c for c in (date_col, mun_col, agravo_col, exame_col, r1) if c]
+    usecols = [c for c in (date_col, mun_col, agravo_col, exame_col, met_col, *res_cols) if c]
     parts = []
     for chunk in pd.read_csv(
         gal_path, usecols=usecols, encoding="latin1",
         chunksize=chunksize, low_memory=False,
     ):
         dt = pd.to_datetime(chunk[date_col], errors="coerce", dayfirst=True)
-        mask = dt.dt.year.between(year_min, date_to_epi()[0] + 1)
+        epi = series_to_epi(dt)
+        mask = epi["year"].between(year_min, date_to_epi()[0]).fillna(False).astype(bool)
         chunk = chunk.loc[mask].copy()
         if chunk.empty:
             continue
-        dt = dt.loc[mask]
-        epi = dt.dt.isocalendar()
-        chunk["epi_year"] = epi.year.astype(int)
-        chunk["epi_week"] = epi.week.astype(int)
-        chunk["municipio"] = chunk[mun_col].astype(str).str.strip().str.upper()
-        agr = chunk[agravo_col] if agravo_col else ""
-        ex = chunk[exame_col] if exame_col else ""
-        chunk["target"] = [infer_target(a, e) for a, e in zip(agr, ex)]
-        if r1:
-            blob = chunk[r1].astype(str).str.casefold()
-            chunk["positives"] = blob.str.contains("positiv", na=False).astype(int)
-        else:
-            chunk["positives"] = 0
-        chunk["tests"] = 1
-        g = chunk.groupby(["epi_year", "epi_week", "target", "municipio"], as_index=False).agg(
-            tests=("tests", "sum"),
-            positives=("positives", "sum"),
+        epi = epi.loc[mask]
+        chunk["epi_year"] = epi["year"].astype(int)
+        chunk["epi_week"] = epi["week"].astype(int)
+        chunk["municipio"] = chunk[mun_col]
+        chunk["agravo_raw"] = chunk[agravo_col] if agravo_col else ""
+        chunk["exame_raw"] = chunk[exame_col] if exame_col else ""
+        chunk["metodologia_raw"] = chunk[met_col] if met_col else ""
+        chunk["resultado"] = (
+            chunk[res_cols].fillna("").astype(str).agg("|".join, axis=1) if res_cols else ""
         )
-        parts.append(g)
+        chunk["n_registros"] = 1
+        parts.append(resumir_resultados(chunk))
 
-    if not parts:
-        empty_t = pd.DataFrame(columns=["epi_year", "epi_week", "target", "municipio", "tests"])
-        empty_p = pd.DataFrame(columns=[
-            "epi_year", "epi_week", "target", "municipio", "tests", "positives", "negatives", "positivity",
-        ])
-        return empty_t, empty_p
+    return weekly_from_dw_agg(pd.concat(parts, ignore_index=True) if parts else None)
 
-    allp = pd.concat(parts, ignore_index=True)
-    pos = (
-        allp.groupby(["epi_year", "epi_week", "target", "municipio"], as_index=False)
-        .agg(tests=("tests", "sum"), positives=("positives", "sum"))
+
+def _ordinal(df: pd.DataFrame) -> pd.Series:
+    return pd.to_numeric(df["epi_year"], errors="coerce") * 100 + pd.to_numeric(
+        df["epi_week"], errors="coerce"
     )
-    pos["negatives"] = (pos["tests"] - pos["positives"]).clip(lower=0)
-    pos["positivity"] = np.where(pos["tests"] > 0, pos["positives"] / pos["tests"], np.nan)
-    tests = pos[["epi_year", "epi_week", "target", "municipio", "tests"]].copy()
-    return tests, pos
 
 
-def _merge_replace_weeks(old: pd.DataFrame, new: pd.DataFrame, key_cols: list[str]) -> pd.DataFrame:
-    if old is None or old.empty:
-        return new.copy()
-    if new is None or new.empty:
-        return old.copy()
-    weeks = new[["epi_year", "epi_week"]].drop_duplicates()
-    keep = old.merge(weeks, on=["epi_year", "epi_week"], how="left", indicator=True)
-    keep = keep[keep["_merge"] == "left_only"].drop(columns=["_merge"])
-    # alinhar colunas
-    cols = list(dict.fromkeys(list(keep.columns) + list(new.columns)))
-    for c in cols:
-        if c not in keep.columns:
-            keep[c] = np.nan
-        if c not in new.columns:
-            new = new.copy()
-            new[c] = np.nan
-    out = pd.concat([keep[cols], new[cols]], ignore_index=True)
-    return out.drop_duplicates(subset=key_cols, keep="last")
+def _substituir_janela(old: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
+    """Troca toda a faixa de SE coberta por `new`; fora dela, mantém o histórico."""
+    if old.empty or new.empty:
+        return (new if old.empty else old).copy()
+    o, n = _ordinal(old), _ordinal(new)
+    fora = old[(o < n.min()) | (o > n.max())]
+    return pd.concat([fora, new], ignore_index=True)
 
 
-def publish_weekly_inputs(
-    tests: pd.DataFrame,
-    pos: pd.DataFrame,
-    outdir: Path | str,
-    *,
-    replace_from_year: int = 2024,
-) -> dict:
+def publish_weekly_inputs(tests: pd.DataFrame, pos: pd.DataFrame, outdir: Path | str) -> dict:
     """Atualiza CSVs que a integração final consome; preserva histórico antigo."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    migrar_arquivos(outdir)
 
     wt_path = outdir / "weekly_tests_by_target_municipio.csv"
     pos_path = outdir / "positivity_by_target_epiweek_municipio.csv"
 
-    old_t = pd.read_csv(wt_path, low_memory=False) if wt_path.exists() else pd.DataFrame()
-    old_p = pd.read_csv(pos_path, low_memory=False) if pos_path.exists() else pd.DataFrame()
+    def _publicar(path: Path, novo: pd.DataFrame) -> pd.DataFrame:
+        old = pd.read_csv(path, low_memory=False) if path.exists() else pd.DataFrame()
+        merged = _substituir_janela(old, novo)
+        ate = aproximado_ate(outdir, path.name)
+        if ate and not novo.empty:
+            primeira = tuple(int(v) for v in novo[["epi_year", "epi_week"]].sort_values(
+                ["epi_year", "epi_week"]).iloc[0])
+            o = _ordinal(merged)
+            antes = merged[o < primeira[0] * 100 + primeira[1]]
+            ate = min(ate, shift_se(*primeira, -1)) if not antes.empty else None
+        registrar(outdir, path.name, ate)
+        return merged
 
-    # só substitui semanas cobertas pelo new (tipicamente janela DW recente)
-    new_t = tests.copy()
-    new_p = pos.copy()
-    if replace_from_year and not new_t.empty:
-        new_t = new_t[pd.to_numeric(new_t["epi_year"], errors="coerce") >= replace_from_year]
-        new_p = new_p[pd.to_numeric(new_p["epi_year"], errors="coerce") >= replace_from_year]
-
-    merged_t = _merge_replace_weeks(
-        old_t, new_t, ["epi_year", "epi_week", "target", "municipio"]
-    )
-    merged_p = _merge_replace_weeks(
-        old_p, new_p, ["epi_year", "epi_week", "target", "municipio"]
-    )
+    merged_t = _publicar(wt_path, tests)
+    merged_p = _publicar(pos_path, pos)
 
     merged_t.to_csv(wt_path, index=False, encoding="utf-8-sig")
     merged_p.to_csv(pos_path, index=False, encoding="utf-8-sig")

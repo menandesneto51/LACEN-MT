@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from etl.epi_week import series_to_epi, shift_se
+
 def log_step(msg):
     print(msg, flush=True)
 
@@ -457,7 +459,7 @@ def build_climate_weekly(climate_path, outdir):
         "oid": clim[oid_col] if oid_col else np.arange(len(clim))
     }).dropna(subset=["municipio","event_date"])
 
-    iso = df["event_date"].dt.isocalendar()
+    iso = series_to_epi(df["event_date"])
     df["epi_year"] = iso["year"].astype(int)
     df["epi_week"] = iso["week"].astype(int)
     sev_map = {"SEVERO": 3, "PERIGO": 2, "PERIGO POTENCIAL": 1}
@@ -538,7 +540,7 @@ def build_sinan_weekly(sinan_path, outdir):
             continue
         used_chunks += 1
         work["target"] = work["agravo_texto"].map(lambda x: infer_target_from_text(x) if str(x).strip() else "nao_classificado_sinan")
-        iso = work["event_date"].dt.isocalendar()
+        iso = series_to_epi(work["event_date"])
         work["ano"] = work["event_date"].dt.year
         work["epi_year"] = iso["year"].astype(int)
         work["epi_week"] = iso["week"].astype(int)
@@ -628,11 +630,11 @@ def build_sim_weekly(sim_path, outdir):
             continue
         used_chunks += 1
         work["target"] = work["causa_texto"].map(lambda x: infer_target_from_text(x) if str(x).strip() else "nao_classificado_sim")
-        iso = work["event_date"].dt.isocalendar()
+        iso = series_to_epi(work["event_date"])
         work["ano"] = work["event_date"].dt.year.astype(int)
         work["epi_year"] = iso["year"].astype(int)
         work["epi_week"] = iso["week"].astype(int)
-        # Dupla checagem pós-isocalendar
+        # Dupla checagem pós-cálculo da SE
         work = work[work["epi_year"].between(1990, 2100)].copy()
         if work.empty:
             continue
@@ -948,9 +950,7 @@ def forecast_statewide(df, outdir):
             return 0.4 * a + 0.6 * b
 
         for step in range(1, 5):
-            w += 1
-            if w > 53:
-                w = 1; y += 1
+            y, w = shift_se(y, w, 1)
             ft = mix(hist[w], recent_t)
             fp = mix(hist_pos[w], recent_p)
             fi = mix(hist_inc[w], recent_i)

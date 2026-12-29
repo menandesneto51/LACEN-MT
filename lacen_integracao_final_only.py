@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from etl.epi_week import shift_se
+
 
 def log(msg: str) -> None:
     print(msg, flush=True)
@@ -420,10 +422,7 @@ def main():
         med_obitos = sub["obitos"].tail(8).median()
         y, w = last_year, last_week
         for step in range(1, 5):
-            w += 1
-            if w > 53:
-                w = 1
-                y += 1
+            y, w = shift_se(y, w, 1)
             forecasts.append({
                 "target": target,
                 "forecast_step": step,

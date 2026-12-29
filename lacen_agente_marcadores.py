@@ -23,6 +23,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Sequence
 
+from lacen_resultado import classificar_resultado
+
 ROOT = Path(__file__).resolve().parent
 OUTDIR_DEFAULT = ROOT / "saida_pipeline"
 STAGE = OUTDIR_DEFAULT / "staging_dw"
@@ -37,23 +39,6 @@ CLASSE_NAO_AGUDO = "nao_agudo_soroprevalencia"
 CLASSE_SINAL_ATIVO = "sinal_agudo_ou_ativo"
 CLASSE_MOLECULAR = "molecular_presenca_ausencia"
 CLASSE_INDET = "indeterminado"
-
-_POS_TOKENS = (
-    r"detect[aá]vel",
-    r"reagente",
-    r"positivo",
-    r"positiva",
-    r"reactive",
-    r"detected",
-)
-_NEG_TOKENS = (
-    r"n[aã]o\s*detect",
-    r"n[aã]o\s*reagente",
-    r"negativ",
-    r"non[\s-]*reactive",
-    r"undetect",
-)
-
 
 @dataclass
 class ClassificacaoMarcador:
@@ -280,17 +265,7 @@ def _cf(text: object) -> str:
 
 
 def _resultado_binario(campos: Sequence[str]) -> str:
-    blob = " ".join(_cf(c) for c in campos if c)
-    if not blob:
-        return "indeterminado"
-    # Negativo primeiro (ex.: "Não Detectável" contém "detect")
-    for tok in _NEG_TOKENS:
-        if re.search(tok, blob):
-            return "negativo"
-    for tok in _POS_TOKENS:
-        if re.search(tok, blob):
-            return "positivo"
-    return "indeterminado"
+    return classificar_resultado(campos)
 
 
 def _familia_de_exame(exame: str, agravo: str = "") -> str:
@@ -584,8 +559,10 @@ def contar_marcadores_semana(
     if col_dt not in df.columns:
         return {}
     dts = pd.to_datetime(df[col_dt], errors="coerce")
-    iso = dts.dt.isocalendar()
-    mask = (iso.year == int(ano)) & (iso.week == int(se))
+    from etl.epi_week import series_to_epi
+
+    epi = series_to_epi(dts)
+    mask = ((epi["year"] == int(ano)) & (epi["week"] == int(se))).fillna(False).astype(bool)
     df = df.loc[mask].fillna("")
     flag_key = "conta_bortman" if uso == "bortman" else "conta_alerta_agudo"
     buckets: dict[tuple[str, str], dict[str, Any]] = {}

@@ -87,19 +87,15 @@ def _parse_se(se: str) -> tuple[int, int] | None:
 
 
 def _shift_se(year: int, week: int, delta: int) -> tuple[int, int]:
-    y, w = int(year), int(week) + int(delta)
-    while w < 1:
-        y -= 1
-        w += 52
-    while w > 52:
-        y += 1
-        w -= 52
-    return y, w
+    from etl.epi_week import shift_se
+
+    return shift_se(year, week, delta)
 
 
-def _iso_week(dt: datetime) -> tuple[int, int]:
-    iso = dt.isocalendar()
-    return int(iso.year), int(iso.week)
+def _se_da_data(dt: datetime) -> tuple[int, int]:
+    from etl.epi_week import date_to_epi
+
+    return date_to_epi(dt)
 
 
 def _now_cuiaba() -> datetime:
@@ -218,7 +214,7 @@ def _completude_gal_micro(
                     dcol = datetime.fromisoformat(raw_col[:10])
                 except ValueError:
                     continue
-                cy, cw = _iso_week(dcol)
+                cy, cw = _se_da_data(dcol)
                 if cy != y or cw != w:
                     continue
                 eleg += 1
@@ -433,7 +429,7 @@ def montar_contexto_maturacao(
         assert alerta_yw
     else:
         # Semana do alerta = SE corrente no fuso MT (emissão)
-        alerta_yw = _iso_week(dt_corte.replace(tzinfo=None))
+        alerta_yw = _se_da_data(dt_corte.replace(tzinfo=None))
         # Se a série ainda não tem a SE corrente, manter calendário (alerta)
         # e analisar N-1 da série quando necessário
 

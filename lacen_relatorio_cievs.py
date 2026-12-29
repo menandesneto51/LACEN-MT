@@ -453,27 +453,30 @@ def _enrich_from_vw_gal(mode: Any, queryable: Any) -> dict[str, Any]:
         out["erro_max_dt"] = type(exc).__name__
 
     try:
+        from etl.epi_week import sql_epi_exprs
+
+        ano_sql, se_sql = sql_epi_exprs("Data_Liberacao_dt")
         weeks = read_sql(
             mode,
             queryable,
-            """
+            f"""
             SELECT TOP 6
-              YEAR(Data_Liberacao_dt) AS y,
-              DATEPART(iso_week, Data_Liberacao_dt) AS iso_w,
+              {ano_sql} AS y,
+              {se_sql} AS se,
               COUNT_BIG(*) AS n_exames,
               COUNT(DISTINCT Municipio_Solicitante) AS n_mun
             FROM dbo.VW_GAL
             WHERE Data_Liberacao_dt >= DATEADD(day, -90, CAST(GETDATE() AS date))
               AND Data_Liberacao_dt IS NOT NULL
-            GROUP BY YEAR(Data_Liberacao_dt), DATEPART(iso_week, Data_Liberacao_dt)
-            ORDER BY y DESC, iso_w DESC
+            GROUP BY {ano_sql}, {se_sql}
+            ORDER BY y DESC, se DESC
             """,
         )
         if not weeks.empty:
             r0 = weeks.iloc[0]
             out["exames_se_recente"] = int(r0["n_exames"])
             out["municipios_com_exame"] = int(r0["n_mun"])
-            out["se_iso"] = f"{int(r0['y'])}-SE{int(r0['iso_w']):02d}"
+            out["se_iso"] = f"{int(r0['y'])}-SE{int(r0['se']):02d}"
             if len(weeks) >= 2:
                 prev = int(weeks.iloc[1]["n_exames"])
                 cur = int(r0["n_exames"])
