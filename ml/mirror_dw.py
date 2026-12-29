@@ -334,7 +334,7 @@ def _epi_le(y1: int, w1: int, y2: int, w2: int) -> bool:
 def seed_alertas_retrospectivos(
     outdir: Path | str,
     max_risco: int = 150,
-    max_silencio: int = 150,
+    max_silencio: int = 0,  # previsão de silêncio suspensa
     horizon_weeks: int = 2,
 ) -> Path:
     """Carimba alertas em semanas com horizonte já observável (não só a fronteira).

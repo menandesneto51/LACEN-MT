@@ -1,180 +1,157 @@
 # -*- coding: utf-8 -*-
-"""Feature store leve a partir de integrated_weekly_surveillance."""
+"""Painel semanal com calendário completo, base das previsões.
+
+A base publicada só tem linha quando houve exame. Aqui toda semana observada no
+estado vira linha (sem exame = 0), para que "semana seguinte" seja de fato a
+semana seguinte. Nada do contexto atual é colado no passado.
+"""
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Iterable, Optional
+from datetime import date
+from typing import Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
-FEATURE_METRICS = (
-    "tests",
-    "positives",
-    "positividade",
-    "notificacoes",
-    "obitos_sim",
-    "incidencia_100k",
-    "risco_composto",
-    "indice_vulnerabilidade",
-    "solicitacoes_100k",
-    # clima / capacidade (quando presentes no weekly)
-    "precipitation_sum_mm",
-    "temperature_2m_max",
-    "relative_humidity_2m_min",
-    "n_eventos_climaticos",
-    "cnes_estabelecimentos",
-    "cnes_leitos_total",
-    "cnes_equipes_esf",
+from etl.epi_week import date_to_epi, inicio_se, semana_completa_mais_recente
+
+MAX_SEMANAS = 104
+JANELA_ATIVA = 8  # série sem exame há mais que isso não é prevista
+
+CLIMA = ("precipitation_sum_mm", "temperature_2m_max", "relative_humidity_2m_min", "n_eventos_climaticos")
+FIXAS = (
+    "indice_vulnerabilidade", "populacao", "cnes_estabelecimentos", "cnes_leitos_total", "cnes_equipes_esf",
 )
 
 
-def _to_num(s: pd.Series) -> pd.Series:
-    return pd.to_numeric(s, errors="coerce")
+def _semana_abs(ano: int, semana: int) -> int:
+    return inicio_se(ano, semana).toordinal() // 7
 
 
-def prepare_weekly(weekly: pd.DataFrame, max_weeks: int = 104) -> pd.DataFrame:
-    df = weekly.copy()
-    for c in (
-        "epi_year", "epi_week", "tests", "positives", "notificacoes", "obitos_sim",
-        "positividade", "incidencia_100k", "risco_composto", "indice_vulnerabilidade",
-        "solicitacoes_100k", "populacao",
-        "precipitation_sum_mm", "temperature_2m_max", "relative_humidity_2m_min",
-        "n_eventos_climaticos", "cnes_estabelecimentos", "cnes_leitos_total", "cnes_equipes_esf",
-    ):
-        if c in df.columns:
-            df[c] = _to_num(df[c])
-    if "positividade" not in df.columns and {"positives", "tests"}.issubset(df.columns):
-        df["positividade"] = np.where(df["tests"] > 0, df["positives"] / df["tests"], np.nan)
-    if "municipio" in df.columns:
-        df["municipio"] = df["municipio"].astype(str).str.strip().str.upper()
+def _com_semana_abs(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.dropna(subset=["epi_year", "epi_week"]).copy()
+    df["epi_year"] = pd.to_numeric(df["epi_year"]).astype(int)
+    df["epi_week"] = pd.to_numeric(df["epi_week"]).astype(int)
+    pares = df[["epi_year", "epi_week"]].drop_duplicates()
+    pares["t"] = [_semana_abs(y, w) for y, w in pares.itertuples(index=False)]
+    return df.merge(pares, on=["epi_year", "epi_week"], how="left")
+
+
+def prepare_weekly(
+    weekly: pd.DataFrame, max_weeks: int = MAX_SEMANAS, hoje: Optional[date] = None
+) -> pd.DataFrame:
+    """Só semanas completas, nas últimas `max_weeks` do calendário; coluna `t` = semana absoluta."""
+    df = weekly.dropna(subset=["municipio"]).copy()
     if "target" in df.columns:
         df["target"] = df["target"].astype(str).str.strip()
-    df = df.dropna(subset=["epi_year", "epi_week", "municipio", "target"], how="any")
-    df["epi_year"] = df["epi_year"].astype(int)
-    df["epi_week"] = df["epi_week"].astype(int)
-    weeks = (
-        df[["epi_year", "epi_week"]]
-        .drop_duplicates()
-        .sort_values(["epi_year", "epi_week"])
-    )
-    if len(weeks) > max_weeks:
-        keep = weeks.tail(max_weeks)
-        df = df.merge(keep, on=["epi_year", "epi_week"], how="inner")
-    df = df.sort_values(["municipio", "target", "epi_year", "epi_week"]).reset_index(drop=True)
-    return df
+    numericas = {"tests", "positives", "notificacoes", "obitos_sim", "risco_composto", *CLIMA, *FIXAS}
+    for c in numericas & set(df.columns):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = _com_semana_abs(df)
+    df = df[df["t"] <= _semana_abs(*semana_completa_mais_recente(hoje))]
+    if df.empty:
+        return df
+    return df[df["t"] > df["t"].max() - max_weeks].reset_index(drop=True)
 
 
-def _merge_context(panel: pd.DataFrame, outdir: Optional[Path]) -> pd.DataFrame:
-    """Anexa vizinhos em alerta e confiança do dado (contexto territorial)."""
-    if outdir is None:
-        return panel
-    outdir = Path(outdir)
-    panel = panel.copy()
-    panel["municipio"] = panel["municipio"].astype(str).str.strip().str.upper()
+def completar_calendario(df: pd.DataFrame, chaves: Sequence[str]) -> pd.DataFrame:
+    """Uma linha por série e semana, da primeira semana da série até a última do estado."""
+    chaves = list(chaves)
+    df = df.copy()
+    if "notificacoes" not in df.columns:
+        df["notificacoes"] = np.nan
+    g = df.groupby(chaves + ["t"])
+    obs = g[["tests", "positives"]].sum().join(g["notificacoes"].sum(min_count=1)).reset_index()
+    if "risco_composto" in df.columns:
+        obs = obs.merge(g["risco_composto"].max().reset_index(), on=chaves + ["t"])
 
-    sil_path = outdir / "municipios_silenciosos.csv"
-    if sil_path.exists():
-        try:
-            sil = pd.read_csv(sil_path, low_memory=False)
-            sil["municipio"] = sil["municipio"].astype(str).str.strip().str.upper()
-            cols = [c for c in ("municipio", "vizinhos_em_alerta", "silencio_com_vizinho_alerta") if c in sil.columns]
-            if len(cols) > 1:
-                agg = sil[cols].groupby("municipio", as_index=False).max(numeric_only=False)
-                panel = panel.merge(agg, on="municipio", how="left")
-        except Exception:
-            pass
-    if "vizinhos_em_alerta" not in panel.columns:
-        panel["vizinhos_em_alerta"] = 0
-    if "silencio_com_vizinho_alerta" not in panel.columns:
-        panel["silencio_com_vizinho_alerta"] = 0
-    panel["vizinhos_em_alerta"] = pd.to_numeric(panel["vizinhos_em_alerta"], errors="coerce").fillna(0)
-    panel["silencio_com_vizinho_alerta"] = (
-        panel["silencio_com_vizinho_alerta"].fillna(False).astype(int)
-    )
+    fim = int(df["t"].max())
+    series = obs.groupby(chaves, as_index=False)["t"].min()
+    n = (fim - series["t"] + 1).to_numpy()
+    grade = series.loc[series.index.repeat(n)].reset_index(drop=True)
+    grade["t"] += grade.groupby(chaves).cumcount()
+    painel = grade.merge(obs, on=chaves + ["t"], how="left")
 
-    qual_path = outdir / "qualidade_dado_municipal.csv"
-    if qual_path.exists():
-        try:
-            q = pd.read_csv(qual_path, low_memory=False)
-            q["municipio"] = q["municipio"].astype(str).str.strip().str.upper()
-            keep = [c for c in ("municipio", "confianca_dado", "gap_sinan_sem_exame") if c in q.columns]
-            if len(keep) > 1:
-                panel = panel.merge(q[keep], on="municipio", how="left")
-        except Exception:
-            pass
-    if "confianca_dado" not in panel.columns:
-        panel["confianca_dado"] = 0.5
-    if "gap_sinan_sem_exame" not in panel.columns:
-        panel["gap_sinan_sem_exame"] = 0
-    panel["confianca_dado"] = pd.to_numeric(panel["confianca_dado"], errors="coerce").fillna(0.5)
-    panel["gap_sinan_sem_exame"] = panel["gap_sinan_sem_exame"].fillna(False).astype(int)
-    return panel
+    # Zero só em semana que o estado tem dado; semana inteira ausente é desconhecida.
+    observada = painel["t"].isin(set(obs["t"]))
+    for c in ("tests", "positives"):
+        painel[c] = painel[c].where(painel[c].notna() | ~observada, 0.0)
+    # Notificação: zero só se o SINAN tem carga daquele grupo na semana.
+    grupo = [c for c in chaves if c != "municipio"] + ["t"]
+    com_sinan = painel.groupby(grupo)["notificacoes"].transform("count") > 0
+    painel["notificacoes"] = painel["notificacoes"].where(painel["notificacoes"].notna() | ~com_sinan, 0.0)
 
-
-def build_panel_features(
-    weekly: pd.DataFrame,
-    windows: Iterable[int] = (4, 8),
-    outdir: Optional[Path | str] = None,
-) -> pd.DataFrame:
-    """Agrega por município-alvo-semana e cria lags / médias móveis / tendência."""
-    df = prepare_weekly(weekly)
-    metrics = [m for m in FEATURE_METRICS if m in df.columns]
-    sum_cols = {"tests", "positives", "notificacoes", "obitos_sim", "n_eventos_climaticos"}
-    agg = {m: "sum" if m in sum_cols else "mean" for m in metrics}
-    if "populacao" in df.columns:
-        agg["populacao"] = "max"
-
-    panel = (
-        df.groupby(["municipio", "target", "epi_year", "epi_week"], as_index=False)
-        .agg(agg)
-        .sort_values(["municipio", "target", "epi_year", "epi_week"])
-        .reset_index(drop=True)
-    )
-
-    gcols = ["municipio", "target"]
-    for m in metrics:
-        panel[f"{m}_lag1"] = panel.groupby(gcols)[m].shift(1)
-        for w in windows:
-            panel[f"{m}_ma{w}"] = panel.groupby(gcols)[m].transform(
-                lambda s, ww=w: s.rolling(ww, min_periods=max(2, ww // 2)).mean()
-            )
-        if f"{m}_ma4" in panel.columns and f"{m}_ma8" in panel.columns:
-            panel[f"{m}_trend"] = panel[f"{m}_ma4"] - panel[f"{m}_ma8"]
-
-    if "tests" in panel.columns:
-        panel["semanas_sem_exame"] = np.where(panel["tests"].fillna(0) > 0, 0.0, 1.0)
-        if "tests_ma8" in panel.columns:
-            panel["semanas_sem_exame"] = np.where(
-                panel["tests_ma8"].fillna(0) < 0.5,
-                panel["semanas_sem_exame"] + 4.0,
-                panel["semanas_sem_exame"],
-            )
-        # atraso relativo: quantas semanas consecutivas sem exame (proxy)
-        zero = (panel["tests"].fillna(0) <= 0).astype(int)
-        panel["semanas_consec_sem_exame"] = zero.groupby(
-            [panel["municipio"], panel["target"]]
-        ).cumsum() * zero
-
-    if "notificacoes" in panel.columns and "tests" in panel.columns:
-        panel["exames_por_notif"] = np.where(
-            panel["notificacoes"].fillna(0) > 0,
-            panel["tests"] / panel["notificacoes"].replace(0, np.nan),
-            np.nan,
+    clima = [c for c in CLIMA if c in df.columns]
+    if clima:
+        painel = painel.merge(
+            df.groupby(["municipio", "t"], as_index=False)[clima].first(), on=["municipio", "t"], how="left"
         )
+    fixas = [c for c in FIXAS if c in df.columns]
+    if fixas:
+        ultimo = df.sort_values("t").groupby("municipio", as_index=False)[fixas].last()
+        painel = painel.merge(ultimo, on="municipio", how="left")
 
-    # Percentil estadual de testes na semana (contexto relativo)
-    if "tests" in panel.columns:
-        panel["tests_pct_estadual"] = panel.groupby(["epi_year", "epi_week"])["tests"].rank(pct=True)
+    se = {t: date_to_epi(date.fromordinal(int(t) * 7)) for t in painel["t"].unique()}
+    painel["epi_year"] = painel["t"].map(lambda t: se[t][0])
+    painel["epi_week"] = painel["t"].map(lambda t: se[t][1])
+    return painel.sort_values(chaves + ["t"]).reset_index(drop=True)
 
-    panel = _merge_context(panel, Path(outdir) if outdir else None)
-    panel["modelo_versao"] = "features_v2"
-    return panel
+
+def _movel(painel: pd.DataFrame, chaves: list[str], col: str, w: int) -> pd.Series:
+    r = painel.groupby(chaves, sort=False)[col].rolling(w, min_periods=max(2, w // 2)).mean()
+    return r.reset_index(level=list(range(len(chaves))), drop=True).reindex(painel.index)
+
+
+def adicionar_historico(painel: pd.DataFrame, chaves: Sequence[str]) -> pd.DataFrame:
+    """Atributos que usam só a semana corrente e as anteriores."""
+    chaves = list(chaves)
+    p = painel.copy()
+    g = p.groupby(chaves, sort=False)
+    if "populacao" in p.columns:
+        p["incidencia_100k"] = p["positives"] / p["populacao"].where(p["populacao"] > 0) * 1e5
+    else:
+        p["incidencia_100k"] = np.nan
+    for c in ("tests", "positives", "notificacoes", "incidencia_100k"):
+        p[f"{c}_lag1"] = g[c].shift(1)
+        p[f"{c}_ma4"] = _movel(p, chaves, c, 4)
+        p[f"{c}_ma8"] = _movel(p, chaves, c, 8)
+        # Referência das anomalias: oito semanas anteriores, sem a corrente.
+        p[f"{c}_ref8"] = p.groupby(chaves, sort=False)[f"{c}_ma8"].shift(1)
+    p["tests_trend"] = p["tests_ma4"] - p["tests_ma8"]
+
+    def _taxa(suf: str) -> pd.Series:
+        return p[f"positives{suf}"] / p[f"tests{suf}"].where(p[f"tests{suf}"] > 0)
+
+    p["positividade"] = _taxa("")
+    for suf in ("_ma4", "_ma8", "_ref8"):
+        p[f"positividade{suf}"] = _taxa(suf)
+    p["positividade_trend"] = p["positividade_ma4"] - p["positividade_ma8"]
+
+    com = p["t"].where(p["tests"] > 0)
+    ultimo = com.groupby([p[c] for c in chaves], sort=False).ffill()
+    p["semanas_consec_sem_exame"] = p["t"] - ultimo
+    p["ativa"] = p["semanas_consec_sem_exame"] < JANELA_ATIVA
+    p["tests_pct_estadual"] = p.groupby("t")["tests"].rank(pct=True)
+    p["estacao_sen"] = np.sin(2 * np.pi * p["epi_week"] / 52.18)
+    p["estacao_cos"] = np.cos(2 * np.pi * p["epi_week"] / 52.18)
+    return p
+
+
+def build_panel_features(weekly: pd.DataFrame, hoje: Optional[date] = None) -> pd.DataFrame:
+    """Painel município × alvo × semana."""
+    df = prepare_weekly(weekly, hoje=hoje)
+    if df.empty:
+        return df
+    chaves = ["municipio", "target"]
+    p = adicionar_historico(completar_calendario(df, chaves), chaves)
+    uf = p.groupby(["target", "t"])["positives"].sum(min_count=1).rename("positivos_uf").reset_index()
+    p = p.merge(uf, on=["target", "t"], how="left")
+    p["modelo_versao"] = "features_v3"
+    return p
 
 
 def latest_week_snapshot(features: pd.DataFrame) -> pd.DataFrame:
-    """Última observação disponível por município-alvo (dados laboratoriais são esparsos)."""
+    """Última semana do estado, só com séries que tiveram exame nas últimas oito semanas."""
     if features.empty:
         return features
-    idx = features.groupby(["municipio", "target"], sort=False).tail(1).index
-    return features.loc[idx].copy()
+    return features[(features["t"] == features["t"].max()) & features["ativa"]].copy()

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Inferência baseline (sem sklearn): forecast, anomalia, risco e silêncio preditos."""
+"""Previsão de demanda, anomalias e risco predito."""
 from __future__ import annotations
 
 from typing import Optional
@@ -7,13 +7,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from .features import latest_week_snapshot, prepare_weekly
-
-
-def _sigmoid(x: np.ndarray | pd.Series) -> np.ndarray:
-    x = np.asarray(x, dtype=float)
-    x = np.clip(x, -20, 20)
-    return 1.0 / (1.0 + np.exp(-x))
+from .features import completar_calendario, latest_week_snapshot, prepare_weekly
+from .train import MODELO_VERSAO, explain_row, familia_agravo, predict_proba_bundle
 
 
 def _advance_epiweek(year: int, week: int, steps: int = 1) -> tuple[int, int]:
@@ -22,62 +17,62 @@ def _advance_epiweek(year: int, week: int, steps: int = 1) -> tuple[int, int]:
     return shift_se(year, week, steps)
 
 
-def forecast_demanda(weekly: pd.DataFrame, horizon: int = 4) -> pd.DataFrame:
-    """Previsão estadual por alvo: média móvel exponencial das últimas 8 semanas."""
-    df = prepare_weekly(weekly)
-    state = (
-        df.groupby(["epi_year", "epi_week", "target"], as_index=False)
-        .agg(
-            tests=("tests", "sum"),
-            positives=("positives", "sum"),
-            notificacoes=("notificacoes", "sum") if "notificacoes" in df.columns else ("tests", "sum"),
-            populacao=("populacao", "sum") if "populacao" in df.columns else ("tests", "size"),
-        )
-        .sort_values(["target", "epi_year", "epi_week"])
-    )
-    if "positividade" not in state.columns:
-        state["positividade"] = np.where(state["tests"] > 0, state["positives"] / state["tests"], np.nan)
+COLUNAS_RISCO = [
+    "municipio", "target", "epi_year", "epi_week", "familia", "prob_alerta_proxima_janela",
+    "limiar_operacional", "acima_limiar", "faixa_predita", "drivers", "tipo_sinal", "acao_sugerida",
+    "metodo", "modelo_versao", "risco_composto", "positividade", "tests", "banda_absoluta",
+    "percentil_estadual", "banda_percentil", "banda_risco", "criterio_banda", "legenda_banda",
+]
+COLUNAS_SILENCIO = [
+    "municipio", "target", "epi_year", "epi_week", "prob_silencio_proxima_janela",
+    "limiar_operacional", "acima_limiar", "faixa_silencio_predita", "tipo_sinal", "acao_sugerida",
+    "metodo", "modelo_versao",
+]
 
+
+def forecast_demanda(weekly: pd.DataFrame, horizon: int = 4, hoje=None) -> pd.DataFrame:
+    """Previsão estadual por alvo: média móvel exponencial das últimas 8 semanas do calendário."""
+    df = prepare_weekly(weekly, hoje=hoje)
+    if df.empty:
+        return pd.DataFrame()
+    df = df.assign(municipio="MT")
+    painel = completar_calendario(df, ["municipio", "target"])
     rows = []
-    for target, sub in state.groupby("target"):
-        sub = sub.reset_index(drop=True)
-        if len(sub) < 6:
-            continue
+    for target, sub in painel.groupby("target"):
         tail = sub.tail(8)
-        # EWMA simples
-        ewma_tests = float(tail["tests"].ewm(span=4, adjust=False).mean().iloc[-1])
-        ewma_pos = float(tail["positividade"].ewm(span=4, adjust=False).mean().iloc[-1])
-        ewma_notif = float(tail["notificacoes"].ewm(span=4, adjust=False).mean().iloc[-1])
-        hist_std = float(tail["tests"].std(ddof=0) or 0.0)
-        last_y, last_w = int(sub.iloc[-1]["epi_year"]), int(sub.iloc[-1]["epi_week"])
+        if len(sub) < 6 or not tail["tests"].sum() > 0:
+            continue
+        ewma = tail[["tests", "positives", "notificacoes"]].ewm(span=4, adjust=False).mean().iloc[-1]
+        desvio = float(tail["tests"].std(ddof=0) or 0.0)
+        ultimo = tail.iloc[-1]
         for step in range(1, horizon + 1):
-            fy, fw = _advance_epiweek(last_y, last_w, step)
-            # intervalo empírico ±1 desvio
+            fy, fw = _advance_epiweek(int(ultimo["epi_year"]), int(ultimo["epi_week"]), step)
             rows.append({
                 "target": target,
                 "forecast_step": step,
                 "forecast_epi_year": fy,
                 "forecast_epi_week": fw,
-                "forecast_tests": round(ewma_tests, 2),
-                "forecast_tests_low": round(max(0.0, ewma_tests - hist_std), 2),
-                "forecast_tests_high": round(ewma_tests + hist_std, 2),
-                "forecast_positividade": round(float(np.nan_to_num(ewma_pos, nan=0.0)), 4),
-                "forecast_notificacoes": round(ewma_notif, 2),
+                "forecast_tests": round(float(ewma["tests"]), 2),
+                "forecast_tests_low": round(max(0.0, float(ewma["tests"]) - desvio), 2),
+                "forecast_tests_high": round(float(ewma["tests"]) + desvio, 2),
+                "forecast_positividade": round(float(ewma["positives"] / ewma["tests"]), 4)
+                if ewma["tests"] > 0 else np.nan,
+                "forecast_notificacoes": round(float(ewma["notificacoes"]), 2),
                 "metodo": "ewma_span4_tail8",
-                "modelo_versao": "baseline_v1",
+                "modelo_versao": "baseline_v2",
             })
     return pd.DataFrame(rows)
 
 
 def detect_anomalias(features: pd.DataFrame, z_threshold: float = 2.5) -> pd.DataFrame:
-    """Anomalias na última semana: desvio vs média móvel 8 semanas."""
+    """Anomalias na última semana: desvio em relação à média das oito semanas anteriores."""
     snap = latest_week_snapshot(features)
     if snap.empty:
         return pd.DataFrame()
 
     rows = []
     for metric in ("tests", "positividade", "incidencia_100k", "notificacoes"):
-        ma = f"{metric}_ma8"
+        ma = f"{metric}_ref8"
         if metric not in snap.columns or ma not in snap.columns:
             continue
         cur = pd.to_numeric(snap[metric], errors="coerce")
@@ -85,7 +80,6 @@ def detect_anomalias(features: pd.DataFrame, z_threshold: float = 2.5) -> pd.Dat
         # desvio relativo robusto
         denom = base.abs().clip(lower=1e-6)
         z_proxy = (cur - base) / denom
-        # também usa z histórico se existir na série completa
         tmp = snap.copy()
         tmp["z_proxy"] = z_proxy
         tmp["metric"] = metric
@@ -97,6 +91,12 @@ def detect_anomalias(features: pd.DataFrame, z_threshold: float = 2.5) -> pd.Dat
             flag = flag | ((cur >= 5) & (cur >= base * 2.0))
         if metric == "positividade":
             flag = flag | ((cur >= 0.35) & (cur - base >= 0.15))
+        # Com calendário completo há muitos zeros: queda só vale se havia volume antes.
+        queda = cur < base
+        if metric in ("tests", "notificacoes"):
+            flag = flag & np.where(queda, base >= 3, cur >= 5)
+        else:
+            flag = flag & (~queda | (pd.to_numeric(snap["positives_ref8"], errors="coerce") >= 0.5))
         hit = tmp.loc[flag].copy()
         if hit.empty:
             continue
@@ -234,156 +234,46 @@ def aplicar_bandas_risco(out: pd.DataFrame, snap: Optional[pd.DataFrame] = None)
     return df
 
 
-def score_risco_predito(features: pd.DataFrame) -> pd.DataFrame:
-    """Probabilidade operacional de município-alvo estar em alerta na próxima janela."""
-    snap = latest_week_snapshot(features)
+def score_risco_predito(features: pd.DataFrame, bundle: Optional[dict]) -> pd.DataFrame:
+    """Probabilidade de alerta nas duas SE seguintes. Sem modelo aprovado no teste, tabela vazia."""
+    snap = latest_week_snapshot(features) if bundle is not None else pd.DataFrame()
     if snap.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=COLUNAS_RISCO)
 
-    from ml.train import familia_agravo, explain_row, load_bundle, predict_proba_bundle
-
-    snap = snap.copy()
-    snap["familia"] = snap["target"].map(familia_agravo)
-
-    probs = np.zeros(len(snap), dtype=float)
-    metodos = []
-    thresholds = []
-    drivers_ml = []
-    for i, (_, row) in enumerate(snap.iterrows()):
-        fam = row.get("familia", "outros")
-        bundle = None
-        try:
-            bundle = load_bundle("risco", familia=str(fam))
-            if bundle is None:
-                bundle = load_bundle("risco")
-        except Exception:
-            bundle = None
-        if bundle is not None:
-            p = float(predict_proba_bundle(bundle, pd.DataFrame([row]))[0])
-            probs[i] = p
-            thr = float(bundle.get("threshold", 0.25))
-            thresholds.append(thr)
-            metodos.append("sklearn_gb_v2_familia" if bundle.get("familia") not in (None, "global") else "sklearn_gb_v2")
-            try:
-                drivers_ml.append(explain_row(bundle, row))
-            except Exception:
-                drivers_ml.append("")
-        else:
-            pos = float(pd.to_numeric(row.get("positividade", 0), errors="coerce") or 0)
-            pos_t = float(pd.to_numeric(row.get("positividade_trend", 0), errors="coerce") or 0)
-            risco = float(pd.to_numeric(row.get("risco_composto", 0), errors="coerce") or 0)
-            tests = float(pd.to_numeric(row.get("tests", 0), errors="coerce") or 0)
-            notif = float(pd.to_numeric(row.get("notificacoes", 0), errors="coerce") or 0)
-            vuln = float(pd.to_numeric(row.get("indice_vulnerabilidade", 0), errors="coerce") or 0)
-            tests_t = float(pd.to_numeric(row.get("tests_trend", 0), errors="coerce") or 0)
-            logit = (
-                -2.2 + 2.8 * pos + 1.5 * np.tanh(pos_t * 5) + 0.35 * min(risco, 10)
-                + 0.15 * np.log1p(tests) + 0.12 * np.log1p(notif)
-                + 0.25 * np.clip(vuln, -3, 3) + 0.4 * np.tanh(tests_t / 5.0)
-            )
-            probs[i] = float(_sigmoid(np.array([logit]))[0])
-            thresholds.append(0.25)
-            metodos.append("baseline_logit_v1")
-            drivers_ml.append("")
-
-    pos = pd.to_numeric(snap.get("positividade", 0), errors="coerce").fillna(0)
-    pos_t = pd.to_numeric(snap.get("positividade_trend", 0), errors="coerce").fillna(0)
-    risco = pd.to_numeric(snap.get("risco_composto", 0), errors="coerce").fillna(0)
-
+    prob = predict_proba_bundle(bundle, snap)
+    limiar = float(bundle["threshold"])
     out = snap[["municipio", "target", "epi_year", "epi_week"]].copy()
-    out["familia"] = snap["familia"].values
-    out["prob_alerta_proxima_janela"] = np.round(probs, 4)
-    out["limiar_operacional"] = thresholds
-    out["acima_limiar"] = out["prob_alerta_proxima_janela"] >= out["limiar_operacional"]
-    out["faixa_predita"] = pd.cut(
-        out["prob_alerta_proxima_janela"],
-        bins=[-0.01, 0.15, 0.30, 0.50, 1.01],
-        labels=["baixo", "moderado", "alto", "muito_alto"],
-    ).astype(str)
-    out["drivers"] = [
-        (d if d else f"positividade={p:.2f}; tendencia_pos={t:.3f}; risco={r:.2f}")
-        for d, p, t, r in zip(drivers_ml, pos, pos_t, risco)
-    ]
+    out["familia"] = snap["target"].map(familia_agravo)
+    out["prob_alerta_proxima_janela"] = prob.round(4)
+    out["limiar_operacional"] = round(limiar, 4)
+    out["acima_limiar"] = prob >= limiar
+    out["faixa_predita"] = np.select(
+        [prob >= 2 * limiar, prob >= limiar, prob >= limiar / 2], ["muito_alto", "alto", "moderado"], "baixo"
+    )
+    out["drivers"] = [explain_row(bundle, r) for _, r in snap.iterrows()]
     out["tipo_sinal"] = "predito"
-    out["acao_sugerida"] = np.where(
-        out["acima_limiar"],
-        "Priorizar monitoramento ativo e articulação com vigilância municipal.",
-        np.where(
-            out["prob_alerta_proxima_janela"] >= 0.20,
+    out["acao_sugerida"] = np.select(
+        [prob >= limiar, prob >= limiar / 2],
+        [
+            "Priorizar monitoramento ativo e articulação com vigilância municipal.",
             "Acompanhar tendência semanal e reforçar coleta se houver sintoma clínico.",
-            "Manter rotina de vigilância laboratorial.",
-        ),
+        ],
+        "Manter rotina de vigilância laboratorial.",
     )
-    out["metodo"] = metodos
-    out["modelo_versao"] = np.where(
-        pd.Series(metodos).astype(str).str.startswith("sklearn"), "sklearn_v2", "baseline_v1"
-    )
+    out["metodo"] = "sklearn_gb"
+    out["modelo_versao"] = MODELO_VERSAO
     out = aplicar_bandas_risco(out, snap)
-    return out.sort_values("prob_alerta_proxima_janela", ascending=False).reset_index(drop=True)
-
-
-def score_silencio_predito(features: pd.DataFrame) -> pd.DataFrame:
-    """Probabilidade de silêncio laboratorial (sem exames) na próxima janela."""
-    snap = latest_week_snapshot(features)
-    if snap.empty:
-        return pd.DataFrame()
-
-    try:
-        from ml.train import load_bundle, predict_proba_bundle
-        bundle = load_bundle("silencio")
-    except Exception:
-        bundle = None
-
-    tests = pd.to_numeric(snap.get("tests", 0), errors="coerce").fillna(0)
-    tests_ma8 = pd.to_numeric(snap.get("tests_ma8", 0), errors="coerce").fillna(0)
-    notif = pd.to_numeric(snap.get("notificacoes", 0), errors="coerce").fillna(0)
-    weeks_zero = pd.to_numeric(snap.get("semanas_sem_exame", 0), errors="coerce").fillna(0)
-    vuln = pd.to_numeric(snap.get("indice_vulnerabilidade", 0), errors="coerce").fillna(0)
-    uso = pd.to_numeric(snap.get("solicitacoes_100k", 0), errors="coerce").fillna(0)
-
-    if bundle is not None:
-        prob = predict_proba_bundle(bundle, snap)
-        metodo = "sklearn_gb_v2"
-        thr = float(bundle.get("threshold", 0.5))
-    else:
-        logit = (
-            -1.0
-            + 0.55 * weeks_zero.clip(0, 12)
-            + 0.8 * (tests <= 0).astype(float)
-            + 0.35 * (tests_ma8 < 1).astype(float)
-            + 0.25 * np.log1p(notif)
-            + 0.2 * vuln.clip(-3, 3)
-            - 0.15 * np.log1p(uso.clip(lower=0))
-        )
-        if "vizinhos_em_alerta" in snap.columns:
-            logit = logit + 0.35 * pd.to_numeric(snap["vizinhos_em_alerta"], errors="coerce").fillna(0).clip(0, 6)
-        prob = _sigmoid(logit)
-        metodo = "baseline_logit_v1"
-        thr = 0.55
-
-    out = snap[["municipio", "target", "epi_year", "epi_week"]].copy()
-    out["prob_silencio_proxima_janela"] = np.round(prob, 4)
-    out["limiar_operacional"] = thr
-    out["acima_limiar"] = out["prob_silencio_proxima_janela"] >= thr
-    out["tests_ultima_semana"] = tests
-    out["tests_ma8"] = tests_ma8
-    out["notificacoes_ultima_semana"] = notif
-    out["semanas_sem_exame"] = weeks_zero
-    out["faixa_silencio_predita"] = pd.cut(
-        out["prob_silencio_proxima_janela"],
-        bins=[-0.01, 0.35, 0.55, 0.75, 1.01],
-        labels=["sem_silencio_aparente", "silencio_moderado", "silencio_provavel", "silencio_critico"],
-    ).astype(str)
-    out["tipo_sinal"] = "predito"
-    out["acao_sugerida"] = np.where(
-        out["acima_limiar"],
-        "Busca ativa: verificar fluxo de coleta/envio e sensibilizar vigilância municipal.",
-        np.where(
-            out["prob_silencio_proxima_janela"] >= 0.45,
-            "Revisar cobertura de testagem e histórico de utilização do LACEN.",
-            "Manter acompanhamento de rotina.",
-        ),
+    return (
+        out.reindex(columns=COLUNAS_RISCO)
+        .sort_values("prob_alerta_proxima_janela", ascending=False)
+        .reset_index(drop=True)
     )
-    out["metodo"] = metodo
-    out["modelo_versao"] = "sklearn_v2" if metodo.startswith("sklearn") else "baseline_v1"
-    return out.sort_values("prob_silencio_proxima_janela", ascending=False).reset_index(drop=True)
+
+
+def score_silencio_predito() -> pd.DataFrame:
+    """Previsão de silêncio suspensa: o rótulo antigo media o fim da série, não a falta de exame.
+
+    A tabela sai vazia, com cabeçalho, para substituir a publicada antes. O silêncio
+    observado continua em municipios_silenciosos.csv.
+    """
+    return pd.DataFrame(columns=COLUNAS_SILENCIO)

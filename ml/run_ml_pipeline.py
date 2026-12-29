@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from ml.backtest import tabela_avaliacao  # noqa: E402
 from ml.features import build_panel_features, latest_week_snapshot  # noqa: E402
 from ml.models import (  # noqa: E402
     detect_anomalias,
@@ -19,13 +20,20 @@ from ml.models import (  # noqa: E402
     score_risco_predito,
     score_silencio_predito,
 )
+from ml.pressao_rede import run_pressao_pipeline  # noqa: E402
+from ml.train import STORE, treinar_risco  # noqa: E402
 
 
 def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def run_ml_pipeline(outdir: Path | str = "saida_pipeline") -> dict[str, Path]:
+def _situacao(aval: dict) -> str:
+    auc = f"AUC no teste {aval['auc']:.2f}" if aval.get("auc") is not None else "sem avaliação"
+    return f"publicado ({auc})" if aval["publicado"] else f"NÃO publicado: {aval['motivo']} ({auc})"
+
+
+def run_ml_pipeline(outdir: Path | str = "saida_pipeline", store: Path | str = STORE) -> dict[str, Path]:
     outdir = Path(outdir)
     weekly_path = outdir / "integrated_weekly_surveillance.csv"
     if not weekly_path.exists():
@@ -35,20 +43,9 @@ def run_ml_pipeline(outdir: Path | str = "saida_pipeline") -> dict[str, Path]:
     weekly = pd.read_csv(weekly_path, low_memory=False)
     _log(f"[ML] Linhas semanais: {len(weekly):,}")
 
-    _log("[ML] Construindo features (lags / médias móveis / clima / CNES / vizinhos)...")
-    features = build_panel_features(weekly, outdir=outdir)
+    _log("[ML] Montando painel semanal com calendário completo...")
+    features = build_panel_features(weekly)
     snap = latest_week_snapshot(features)
-
-    _log("[ML] Treinando modelos sklearn (se disponível)...")
-    try:
-        from ml.train import train_and_save
-        meta = train_and_save(features)
-        _log(f"[ML] Treino: sklearn={meta.get('sklearn')} versao={meta.get('modelo_versao')}")
-        if meta.get("models"):
-            for k, v in meta["models"].items():
-                _log(f"[ML]   {k}: {v}")
-    except Exception as exc:
-        _log(f"[ML][AVISO] Treino sklearn pulado: {exc}")
 
     # Snapshot compacto da última observação por município-alvo
     feat_out = outdir / "ml_features_latest.csv"
@@ -68,65 +65,26 @@ def run_ml_pipeline(outdir: Path | str = "saida_pipeline") -> dict[str, Path]:
     _log(f"[ML] {an_out.name}: {len(an):,} linhas")
 
     _log("[ML] Risco predito...")
-    risco = score_risco_predito(features)
+    bundle, aval = treinar_risco(features, store_dir=store)
+    risco = score_risco_predito(features, bundle if aval["publicado"] else None)
     risco_out = outdir / "ml_risco_predito.csv"
     risco.to_csv(risco_out, index=False, encoding="utf-8-sig")
-    _log(f"[ML] {risco_out.name}: {len(risco):,} linhas")
+    _log(f"[ML] {risco_out.name}: {len(risco):,} linhas | {_situacao(aval)}")
 
-    _log("[ML] Silêncio predito...")
-    silencio = score_silencio_predito(features)
+    silencio = score_silencio_predito()
     silencio_out = outdir / "ml_silencio_predito.csv"
     silencio.to_csv(silencio_out, index=False, encoding="utf-8-sig")
-    _log(f"[ML] {silencio_out.name}: {len(silencio):,} linhas")
+    _log("[ML] Previsão de silêncio suspensa; o silêncio observado segue em municipios_silenciosos.csv")
 
-    pressao_out = outdir / "ml_pressao_rede_predito.csv"
-    try:
-        _log("[ML] Pressão de rede predita...")
-        from ml.pressao_rede import run_pressao_pipeline
-        pr_paths = run_pressao_pipeline(weekly, outdir=outdir)
-        pressao_out = pr_paths.get("pressao", pressao_out)
-        _log(f"[ML] {pressao_out.name} gerado")
-        bt_pr = outdir / "ml_pressao_rede_backtest.csv"
-        if bt_pr.exists():
-            try:
-                _btp = pd.read_csv(bt_pr)
-                if not _btp.empty and "auc" in _btp.columns:
-                    r0 = _btp.iloc[0]
-                    _log(
-                        f"[ML]   pressao backtest: auc={r0.get('auc')} "
-                        f"confirmacao={r0.get('confirmacao')} P@20={r0.get('precision_at_20')}"
-                    )
-            except Exception:
-                pass
-    except Exception as exc:
-        _log(f"[ML][AVISO] Pressão predita pulada: {exc}")
+    _log("[ML] Pressão de rede predita...")
+    pr_paths, aval_pressao = run_pressao_pipeline(weekly, outdir, store_dir=store)
+    pressao_out = pr_paths["pressao"]
+    _log(f"[ML] {pressao_out.name}: {_situacao(aval_pressao)}")
 
-    _log("[ML] Backtest temporal...")
     bt_out = outdir / "ml_backtest_summary.csv"
-    try:
-        from ml.backtest import run_backtest
-        bt = run_backtest(features)
-        bt.to_csv(bt_out, index=False, encoding="utf-8-sig")
-        _log(f"[ML] {bt_out.name}: {len(bt):,} linhas")
-        if not bt.empty and "auc" in bt.columns:
-            for _, r in bt[bt["escopo"].astype(str).eq("global")].iterrows():
-                _log(
-                    f"[ML]   backtest {r.get('modelo')}: auc={r.get('auc')} "
-                    f"confirmacao={r.get('confirmacao')} n={r.get('n')}"
-                )
-        # Reanexa backtest de pressão se já gerado
-        bt_pr = outdir / "ml_pressao_rede_backtest.csv"
-        if bt_pr.exists():
-            try:
-                _btp = pd.read_csv(bt_pr)
-                if not _btp.empty:
-                    bt2 = pd.concat([bt, _btp], ignore_index=True)
-                    bt2.to_csv(bt_out, index=False, encoding="utf-8-sig")
-            except Exception:
-                pass
-    except Exception as exc:
-        _log(f"[ML][AVISO] Backtest pulado: {exc}")
-        bt_out = outdir / "ml_backtest_summary.csv"
+    pd.concat(
+        [tabela_avaliacao("risco", aval), pd.read_csv(pr_paths["backtest"])], ignore_index=True
+    ).to_csv(bt_out, index=False, encoding="utf-8-sig")
 
     # Também atualiza forecast estadual legado com método EWMA (compatível)
     if not fc.empty:
