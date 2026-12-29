@@ -46,6 +46,7 @@ from lacen_alerta_modelo import (  # noqa: E402
     format_telegram,
     montar_alerta_from_outdir,
 )
+from lacen_qualidade import liberar_envio  # noqa: E402
 
 OUTDIR_DEFAULT = ROOT / "saida_pipeline"
 
@@ -185,11 +186,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Destinatário (default: EMAIL_TO / EMAIL_DESTINATARIO / menandesneto@gmail.com)",
     )
+    parser.add_argument(
+        "--forcar-envio",
+        action="store_true",
+        help="Envia mesmo com a verificação de qualidade bloqueando (após conferência)",
+    )
     args = parser.parse_args(argv)
 
     _load_dotenv(ROOT / ".env")
 
     outdir = args.outdir if args.outdir.is_absolute() else (ROOT / args.outdir)
+    if not args.dry_run and not liberar_envio(outdir, args.forcar_envio):
+        return 4
     alerta = montar_alerta_from_outdir(outdir, tipo="TESTE", top_n=max(1, args.top))
     subject, body, html_body = format_email(alerta)
     tg_text = format_telegram(alerta)

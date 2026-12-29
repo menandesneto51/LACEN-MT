@@ -32,6 +32,8 @@ from lacen_briefing_epi import (
     _norm_mun,
     _shift_se,
 )
+from lacen_municipios import eh_mt
+from lacen_sinan import Cobertura as CoberturaSinan, aviso as texto_aviso_sinan
 
 ROOT = Path(__file__).resolve().parent
 OUTDIR_DEFAULT = ROOT / "saida_pipeline"
@@ -59,7 +61,7 @@ SOURCE_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     ),
     "ml_risco_predito": (
         ("lacen_ml_risco_predito",),
-        ("ml_risco_predito.csv", "municipios_em_risco.csv"),
+        ("ml_risco_predito.csv",),
     ),
     "ml_silencio_predito": (
         ("lacen_ml_silencio_predito",),
@@ -679,6 +681,7 @@ class RelatorioCIEVS:
     confirmacao_alertas: str = "—"
     crs_top: list[dict[str, str]] = field(default_factory=list)
     aviso_atraso: str = ""
+    aviso_sinan: str = ""
     # Fontes
     fonte_primaria: str = "—"
     fontes_presentes: list[str] = field(default_factory=list)
@@ -1945,7 +1948,6 @@ _ICON = {
     "lacuna": "🔗",
 }
 
-_MUNICIPIOS_MT: frozenset[str] | None = None
 
 
 def _canal_endemico_atencao(rel: RelatorioCIEVS) -> list[dict[str, str]]:
@@ -2730,7 +2732,9 @@ def montar_relatorio(
     sources: RelatorioSources | None = None,
     incluir_parecer_ve: bool = True,
 ) -> RelatorioCIEVS:
+    global OUTDIR_ALERTA
     outdir = Path(outdir)
+    OUTDIR_ALERTA = outdir  # anomalias e série semanal do alerta saem da mesma base
     src = sources or load_relatorio_sources(outdir, prefer_dw=prefer_dw)
 
     # Lab-epi define a SE única; KPIs A–D e rankings usam a mesma referência.
@@ -2762,6 +2766,9 @@ def montar_relatorio(
     )
 
     aviso = _aviso_atraso_bases(src, lab_meta, se)
+    se_ref = _parse_se(se)
+    aviso_sinan = texto_aviso_sinan(CoberturaSinan.do_arquivo(outdir), *se_ref) if se_ref else ""
+    aviso = " ".join(t for t in (aviso, aviso_sinan) if t)
 
     # Bloco E — mesma SE operacional do lab-epi (Top 10)
     briefing_raw = gerar_briefing_epi(
@@ -2980,6 +2987,7 @@ def montar_relatorio(
         confirmacao_alertas=confirmacao,
         crs_top=crs_top,
         aviso_atraso=aviso,
+        aviso_sinan=aviso_sinan,
         fonte_primaria=src.fonte_primaria,
         fontes_presentes=fontes,
         banner_fonte=src.banner,
@@ -4858,41 +4866,9 @@ def _norm_mun_key(text: object) -> str:
     return re.sub(r"\s+", " ", s)
 
 
-def _municipios_mt() -> frozenset[str]:
-    """Nomes normalizados dos 141 municípios de MT (malha geo)."""
-    global _MUNICIPIOS_MT
-    if _MUNICIPIOS_MT is not None:
-        return _MUNICIPIOS_MT
-    names: set[str] = set()
-    geo = ROOT / "geo" / "mt_municipios.geojson"
-    if geo.is_file():
-        try:
-            data = json.loads(geo.read_text(encoding="utf-8"))
-            for feat in data.get("features") or []:
-                props = feat.get("properties") or {}
-                nm = (
-                    props.get("name")
-                    or props.get("NM_MUN")
-                    or props.get("nome")
-                    or ""
-                )
-                if nm:
-                    names.add(_norm_mun_key(nm))
-        except (OSError, json.JSONDecodeError, TypeError):
-            pass
-    _MUNICIPIOS_MT = frozenset(names)
-    return _MUNICIPIOS_MT
-
-
 def _eh_municipio_mt(mun: str) -> bool:
     """Exclui residência/origem fora de MT (ex.: Rio de Janeiro/RJ nos dados GAL)."""
-    m = _norm_mun_key(mun)
-    if not m:
-        return False
-    mt = _municipios_mt()
-    if not mt:
-        return True
-    return m in mt
+    return eh_mt(mun)
 
 
 def _secao_alerta(num: int | str | None, titulo: str, icon: str) -> str:
@@ -5163,8 +5139,6 @@ def analise_juina_hepatite_b(rel: RelatorioCIEVS) -> list[str]:
         ),
         None,
     )
-    ex_gal = gal_sinan.get("exames") if gal_sinan else exames
-    notif = gal_sinan.get("notificacoes") if gal_sinan else "0"
 
     anom_juina = [
         r
@@ -5236,15 +5210,17 @@ def analise_juina_hepatite_b(rel: RelatorioCIEVS) -> list[str]:
     if max_r is not None and float(max_r) >= 40:
         lines.append(
             f"Desde 2026, picos recorrentes de solicitações HBV (até "
-            f"{_fmt_num_pt(max_r)} exames/semana) com positividade zero no marcador "
-            f"de alerta — compatível com rastreio ampliado."
+            f"{_fmt_num_pt(max_r)} exames/semana) no marcador de alerta."
         )
 
-    lines.append(
-        f"{_ICON['lacuna']} Lacuna lab × notificação: {ex_gal} exames, "
-        f"{notif or 0} notificações — cruzar fichas e estratificar "
-        f"(infecção aguda × sorologia/cronicidade)."
-    )
+    if gal_sinan and gal_sinan.get("gal_sem_sinan"):
+        lines.append(
+            f"{_ICON['lacuna']} Lacuna lab × notificação: {gal_sinan.get('exames')} exames, "
+            f"{gal_sinan.get('notificacoes') or 0} notificações — cruzar fichas e estratificar "
+            f"(infecção aguda × sorologia/cronicidade)."
+        )
+    elif rel.aviso_sinan:
+        lines.append(f"{_ICON['info']} {rel.aviso_sinan}")
     lines.append(
         f"{_ICON['info']} Conclusão: sinal orienta investigação; não declara surto "
         "de hepatite aguda conforme Guia de Vigilância do Ministério da Saúde."
@@ -5441,6 +5417,12 @@ def format_alerta_unificado(rel: RelatorioCIEVS) -> tuple[str, str, str]:
         for r in recs
     ) or "<li style='color:#555'>(sem recomendação prioritária)</li>"
 
+    aviso_html = (
+        "<p style='font-size:13px;line-height:1.5'><b>Aviso:</b> "
+        f"{html.escape(_suavizar_texto_publico(rel.aviso_atraso))}</p>"
+        if rel.aviso_atraso
+        else ""
+    )
     html_body = f"""<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <title>{html.escape(subject)}</title></head>
@@ -5461,6 +5443,7 @@ Leitura: <b>{html.escape(leitura)}</b><br>
 </td></tr>
 <tr><td style="padding:16px 32px">
 <p style="font-size:13px;line-height:1.5">{html.escape(_kpi_strip_publico(rel))}</p>
+{aviso_html}
 </td></tr>
 <tr><td style="padding:8px 32px">
 <h2 style="font-size:15px;color:#0b3d5c;font-family:Arial,sans-serif">{html.escape(_secao_alerta(1, "Solicitações e anomalias", _ICON["solic"]))}</h2>
@@ -5511,6 +5494,7 @@ def to_telegram_unificado(rel: RelatorioCIEVS, *, max_chars: int = 4096) -> str:
         "",
         f"<b>{_ICON['kpi']} Indicadores</b>",
         html.escape(_kpi_strip_publico(rel)[:400]),
+        *([html.escape(_suavizar_texto_publico(f"Aviso: {rel.aviso_atraso}"))] if rel.aviso_atraso else []),
         "",
         f"<b>{html.escape(_secao_alerta(1, 'Solicitações e anomalias', _ICON['solic']))}</b>",
     ]

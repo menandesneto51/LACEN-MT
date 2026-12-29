@@ -26,6 +26,7 @@ from lacen_agente_ve import (  # noqa: E402
     gerar_parecer_ve,
     juina_hbv_one_liner,
 )
+from lacen_qualidade import liberar_envio  # noqa: E402
 from enviar_alerta_teste import (  # noqa: E402
     _env,
     _load_dotenv,
@@ -83,12 +84,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Desliga reescrita LLM mesmo com API key",
     )
+    parser.add_argument(
+        "--forcar-envio",
+        action="store_true",
+        help="Envia mesmo com a verificação de qualidade bloqueando (após conferência)",
+    )
     args = parser.parse_args(argv)
 
     _load_dotenv(ROOT / ".env")
     _load_dotenv(ROOT.parent / "Sentinela" / ".env")
 
     outdir = args.outdir if args.outdir.is_absolute() else (ROOT / args.outdir)
+    enviar = not args.dry_run and (args.enviar or args.telegram or args.email)
+    if enviar and not liberar_envio(outdir, args.forcar_envio):
+        return 4
     parecer = gerar_parecer_ve(
         outdir,
         se=args.se,

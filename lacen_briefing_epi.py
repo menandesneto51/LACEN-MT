@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from lacen_sinan import linha_tem_sinan
+
 ROOT = Path(__file__).resolve().parent
 OUTDIR_DEFAULT = ROOT / "saida_pipeline"
 
@@ -1561,6 +1563,7 @@ def gal_sinan_divergencia(
     Divergência GAL×SINAN para qualquer evento/agravo na SE.
     Chave: município × família (agravo_sinan/target).
     Flags: gal_sem_sinan | sinan_sem_gal | ambos.
+    Só compara agravos com o SINAN carregado na SE (ver `lacen_sinan`).
     """
     yw = _parse_se(se) if isinstance(se, str) else se
     if not yw:
@@ -1587,8 +1590,10 @@ def gal_sinan_divergencia(
                 "exames": 0.0,
                 "positivos": 0.0,
                 "notificacoes": 0.0,
+                "sinan": False,
             },
         )
+        a["sinan"] = bool(a["sinan"]) or linha_tem_sinan(r)
         a["exames"] = float(a["exames"]) + (_num(r.get("tests"), 0) or 0)
         a["positivos"] = float(a["positivos"]) + (_num(r.get("positives"), 0) or 0)
         a["notificacoes"] = float(a["notificacoes"]) + (
@@ -1602,6 +1607,8 @@ def gal_sinan_divergencia(
         exames = float(a["exames"])
         notif = float(a["notificacoes"])
         flag = ""
+        if not a["sinan"]:
+            continue  # sem carga do agravo na SE não há o que comparar
         if exames >= min_exames and notif < min_notif:
             flag = "gal_sem_sinan"
         elif notif >= min_notif and exames <= 0:

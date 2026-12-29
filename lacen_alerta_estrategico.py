@@ -1285,11 +1285,13 @@ def montar_alerta_estrategico(rel: Any) -> dict[str, Any]:
 
     lines.extend(["", "LACUNAS LABORATÓRIO × VIGILÂNCIA", ""])
     lac_show = [s for s in lacunas if s.municipio_key != "JUINA"][:4]
-    if not lac_show:
+    if rel.aviso_sinan:
+        lines.append(rel.aviso_sinan)
+    elif not lac_show:
         lines.append("Sem lacunas de grande magnitude além das já citadas.")
-    else:
+    if lac_show:
         for i, s in enumerate(lac_show):
-            if i:
+            if i or rel.aviso_sinan:
                 lines.append("")
             lines.append(f"{s.municipio} · {s.agravo}")
             lines.append(
@@ -1412,7 +1414,7 @@ def montar_alerta_estrategico(rel: Any) -> dict[str, Any]:
             f"requer validação nominal.</span></p>"
         )
     lac_html = "".join(lac_html_parts) or (
-        "<p style='color:#555'>Sem lacunas adicionais de grande magnitude.</p>"
+        f"<p style='color:#555'>{esc(rel.aviso_sinan or 'Sem lacunas adicionais de grande magnitude.')}</p>"
     )
 
     enc_html = "<br>".join(esc(x) if x else "<br>" for x in encaminhamentos(sinais, lacunas))
@@ -1621,6 +1623,8 @@ font-family:Arial,sans-serif;font-size:12px;color:#666">
             ),
         ])
     tg.extend(["", "<b>Lacunas lab × vigilância</b>"])
+    if rel.aviso_sinan:
+        tg.append(html.escape(rel.aviso_sinan))
     for s in lac_show[:3]:
         tg.append(
             html.escape(

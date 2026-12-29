@@ -199,6 +199,12 @@ def _divergencia_gal_notif(
         w["municipio"] = w["municipio"].astype(str).str.strip().str.upper()
         w["tests"] = pd.to_numeric(w.get("tests"), errors="coerce").fillna(0)
         w["notificacoes"] = pd.to_numeric(w.get("notificacoes"), errors="coerce").fillna(0)
+        # Só entram agravos com SINAN carregado: sem carga, zero notificação não é lacuna.
+        com_sinan = (
+            w["sinan_disponivel"].astype(str).str.casefold().isin({"true", "1", "1.0"})
+            if "sinan_disponivel" in w.columns
+            else pd.Series(False, index=w.index)
+        )
         weeks = (
             w[["epi_year", "epi_week"]]
             .dropna()
@@ -207,7 +213,7 @@ def _divergencia_gal_notif(
             .tail(1)
         )
         if not weeks.empty:
-            cur = w.merge(weeks, on=["epi_year", "epi_week"], how="inner")
+            cur = w[com_sinan].merge(weeks, on=["epi_year", "epi_week"], how="inner")
             g = cur.groupby("municipio", as_index=False).agg(
                 exames_janela=("tests", "sum"),
                 notificacoes_janela=("notificacoes", "sum"),

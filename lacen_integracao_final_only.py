@@ -8,11 +8,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from etl.calendario import aproximado_ate, migrar_arquivos, registrar
 from etl.epi_week import shift_se
-
-
-def log(msg: str) -> None:
-    print(msg, flush=True)
+from lacen_municipios import separar_mt
+from lacen_sinan import Cobertura
 
 
 def log(msg: str) -> None:
@@ -109,6 +108,11 @@ def read_csv(path: Path) -> pd.DataFrame:
     raise ValueError(f"Não foi possível ler {path}")
 
 
+def ler_mt(path: Path) -> pd.DataFrame:
+    """Lê a tabela com o nome canônico do município, só com linhas de MT."""
+    return separar_mt(read_csv(path))[0]
+
+
 def robust_z(s: pd.Series) -> pd.Series:
     s = pd.to_numeric(s, errors="coerce")
     med = s.median()
@@ -201,15 +205,29 @@ def main():
     outdir = Path(args.outdir)
     log("[A] Lendo arquivos já prontos do saida_pipeline")
 
-    positivity_weekly = read_csv(outdir / "positivity_by_target_epiweek_municipio.csv")
-    weekly_tests = read_csv(outdir / "weekly_tests_by_target_municipio.csv")
-    weekly_alerts = read_csv(outdir / "weekly_alerts.csv")
-    municipal_master = ensure_vulnerability(read_csv(outdir / "municipal_master.csv"))
-    pop = read_csv(outdir / "populacao_municipio.csv")
-    climate = read_csv(outdir / "climate_weekly_municipio.csv")
-    sinan = read_csv(outdir / "sinan_weekly_municipio.csv")
-    sim = read_csv(outdir / "sim_weekly_municipio.csv")
-    cnes = read_csv(outdir / "cnes_capacity_municipio.csv")
+    migrar_arquivos(outdir)
+
+    # A cobertura do SINAN usa a base inteira; as demais leituras ficam só com MT.
+    cobertura = Cobertura.do_arquivo(outdir)
+    positivity_weekly, fora_mt = separar_mt(
+        read_csv(outdir / "positivity_by_target_epiweek_municipio.csv")
+    )
+    fora_mt.to_csv(outdir / "exames_fora_mt.csv", index=False, encoding="utf-8-sig")
+    log(f"[A] Residentes fora de MT: {len(fora_mt):,} linhas em exames_fora_mt.csv")
+    weekly_tests = ler_mt(outdir / "weekly_tests_by_target_municipio.csv")
+    # Alertas sazonais vêm da etapa pesada, que nem toda instalação executa.
+    alerts_path = outdir / "weekly_alerts.csv"
+    weekly_alerts = ler_mt(alerts_path) if alerts_path.exists() else None
+    municipal_master = ensure_vulnerability(
+        ler_mt(outdir / "municipal_master.csv").drop_duplicates("municipio")
+    )
+    pop = ler_mt(outdir / "populacao_municipio.csv").drop_duplicates(["municipio", "ano"])
+    climate = ler_mt(outdir / "climate_weekly_municipio.csv").drop_duplicates(
+        ["municipio", "epi_year", "epi_week"]
+    )
+    sinan = ler_mt(outdir / "sinan_weekly_municipio.csv")
+    sim = ler_mt(outdir / "sim_weekly_municipio.csv")
+    cnes = ler_mt(outdir / "cnes_capacity_municipio.csv").drop_duplicates("municipio")
 
     # Diagnóstico SIM: arquivo legado com ano=1 não entra no join
     try:
@@ -248,6 +266,10 @@ def main():
         if col not in weekly.columns:
             weekly[col] = np.nan
 
+    # Grafias diferentes do mesmo município viram uma linha só.
+    chave = ["epi_year", "epi_week", "target", "municipio"]
+    weekly = weekly.groupby(chave, as_index=False)[["tests", "positives", "negatives"]].sum()
+
     if "ano" not in weekly.columns:
         weekly["ano"] = pd.to_numeric(weekly["epi_year"], errors="coerce")
 
@@ -284,13 +306,13 @@ def main():
         .agg(notificacoes_mun_semana=("notificacoes", "sum"))
     )
     weekly = weekly.merge(sinan_mun, on=["epi_year", "epi_week", "municipio"], how="left")
-    weekly["notificacoes"] = weekly["notificacoes"].fillna(0)
-    # Se o alvo não mapeou, ainda registra o total municipal da semana (rateado em 0; usa coluna auxiliar)
-    weekly["notificacoes"] = np.where(
-        weekly["notificacoes"] > 0,
-        weekly["notificacoes"],
-        0.0,
-    )
+    # Zero só quando o agravo está carregado na SE; sem carga fica vazio (desconhecido).
+    pares = weekly[["agravo_sinan", "epi_year", "epi_week"]].drop_duplicates()
+    pares["sinan_disponivel"] = [
+        cobertura.disponivel(*t) for t in pares.itertuples(index=False)
+    ]
+    weekly = weekly.merge(pares, on=["agravo_sinan", "epi_year", "epi_week"], how="left")
+    weekly["notificacoes"] = weekly["notificacoes"].fillna(0).where(weekly["sinan_disponivel"])
 
     weekly = weekly.merge(climate, on=["municipio", "epi_year", "epi_week"], how="left")
     weekly = weekly.merge(municipal_master, on="municipio", how="left")
@@ -307,7 +329,7 @@ def main():
     weekly["positives"] = weekly["positives"].fillna(0).clip(lower=0)
     weekly["positives"] = np.where(weekly["positives"] > weekly["tests"], weekly["tests"], weekly["positives"])
     weekly["negatives"] = weekly["negatives"].fillna(0).clip(lower=0)
-    weekly["notificacoes"] = weekly["notificacoes"].fillna(0).clip(lower=0)
+    weekly["notificacoes"] = weekly["notificacoes"].clip(lower=0)
     weekly["obitos_sinan"] = weekly["obitos_sinan"].fillna(0).clip(lower=0)
     weekly["encerrados_sinan"] = weekly["encerrados_sinan"].fillna(0).clip(lower=0)
     weekly["obitos_sim"] = weekly["obitos_sim"].fillna(0).clip(lower=0)
@@ -361,17 +383,24 @@ def main():
     log("[D] Gravando saídas finais")
 
     weekly.to_csv(outdir / "integrated_weekly_surveillance.csv", index=False, encoding="utf-8-sig")
-
-    alerts = weekly_alerts.merge(
-        weekly[[
-            "epi_year", "epi_week", "target", "municipio",
-            "notificacoes", "obitos_sim", "incidencia_100k", "mortalidade_100k",
-            "solicitacoes_100k", "risco_composto", "nivel_risco"
-        ]],
-        on=["epi_year", "epi_week", "target", "municipio"],
-        how="left",
+    registrar(
+        outdir, "integrated_weekly_surveillance.csv",
+        aproximado_ate(outdir, "positivity_by_target_epiweek_municipio.csv"),
     )
-    alerts.to_csv(outdir / "integrated_alerts.csv", index=False, encoding="utf-8-sig")
+
+    if weekly_alerts is None:
+        log("[AVISO] weekly_alerts.csv ausente — integrated_alerts.csv não foi atualizado.")
+    else:
+        alerts = weekly_alerts.merge(
+            weekly[chave + [
+                "notificacoes", "obitos_sim", "incidencia_100k", "mortalidade_100k",
+                "solicitacoes_100k", "risco_composto", "nivel_risco",
+            ]],
+            on=chave,
+            how="left",
+        )
+        alerts.to_csv(outdir / "integrated_alerts.csv", index=False, encoding="utf-8-sig")
+        registrar(outdir, "integrated_alerts.csv", aproximado_ate(outdir, "weekly_alerts.csv"))
 
     annual = weekly.groupby(["ano", "target"], dropna=False).agg(
         testes=("tests", "sum"),
@@ -565,8 +594,7 @@ def write_territorial_intelligence(weekly: pd.DataFrame, outdir: Path) -> None:
     mm_path = outdir / "municipal_master.csv"
     pop_path = outdir / "populacao_municipio.csv"
     if mm_path.exists():
-        mm = read_csv(mm_path)
-        mm["municipio"] = mm["municipio"].astype(str).str.strip().str.upper()
+        mm = ler_mt(mm_path)
         if "indice_vulnerabilidade" in mm.columns:
             mm["indice_vulnerabilidade"] = pd.to_numeric(mm["indice_vulnerabilidade"], errors="coerce")
         else:
@@ -576,8 +604,7 @@ def write_territorial_intelligence(weekly: pd.DataFrame, outdir: Path) -> None:
         mm["indice_vulnerabilidade"] = 0.0
 
     if pop_path.exists():
-        pop = read_csv(pop_path)
-        pop["municipio"] = pop["municipio"].astype(str).str.strip().str.upper()
+        pop = ler_mt(pop_path)
         pop["ano"] = pd.to_numeric(pop.get("ano"), errors="coerce")
         pop["populacao"] = pd.to_numeric(pop.get("populacao"), errors="coerce")
         pop = pop.sort_values(["municipio", "ano"]).groupby("municipio", as_index=False).tail(1)
@@ -724,7 +751,7 @@ def write_territorial_intelligence(weekly: pd.DataFrame, outdir: Path) -> None:
             util2["agravo_alvo"] = util2["target"]
         util = enriquecer_acoes(util2)
         sinan_path = outdir / "sinan_weekly_municipio.csv"
-        sinan_df = read_csv(sinan_path) if sinan_path.exists() else None
+        sinan_df = ler_mt(sinan_path) if sinan_path.exists() else None
         qual = qualidade_dado_semanal(df, sinan_df)
         qual.to_csv(outdir / "qualidade_dado_municipal.csv", index=False, encoding="utf-8-sig")
         log(f"[E] Qualidade do dado: {len(qual)} municípios")

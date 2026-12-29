@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from etl.calendario import registrar
 from etl.epi_week import series_to_epi
 
 ROOT = Path(__file__).resolve().parent
@@ -102,6 +103,7 @@ def rebuild_sim_weekly(
         .reset_index()
     )
     weekly.to_csv(outdir / "sim_weekly_municipio.csv", index=False, encoding="utf-8-sig")
+    registrar(outdir, "sim_weekly_municipio.csv")
 
     demo = (
         work.groupby(["ano", "target", "municipio"], dropna=False)

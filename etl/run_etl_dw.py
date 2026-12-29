@@ -13,7 +13,7 @@ import argparse
 import json
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,9 @@ from etl.build_weekly_from_gal import (  # noqa: E402
     weekly_from_local_gal,
 )
 from etl.dw_extract import check_dw_tcp, run_extract, staging_dir  # noqa: E402
-from etl.epi_week import format_se, semana_completa_mais_recente  # noqa: E402
+from etl.calendario import aproximado_ate, eh_oficial  # noqa: E402
+from etl.epi_week import format_se, inicio_se, semana_completa_mais_recente  # noqa: E402
+from lacen_qualidade import avaliar as avaliar_qualidade  # noqa: E402
 
 PY = ROOT / ".venv" / "Scripts" / "python.exe"
 if not PY.exists():
@@ -47,6 +49,22 @@ def _run(args: list[str], *, check: bool = False) -> int:
     if check and code != 0:
         raise RuntimeError(f"Comando falhou ({code}): {' '.join(str(a) for a in args)}")
     return code
+
+
+def janela_semanas(args: argparse.Namespace, outdir: Path, hoje: date) -> int:
+    """Semanas a reler do DW.
+
+    `--desde-ano` vence. Sem ele, relê tudo desde 2024 enquanto aquele período não
+    tiver vindo do DW com a leitura corrigida (só convertido de ISO não basta).
+    """
+    arquivo = "positivity_by_target_epiweek_municipio.csv"
+    desde = args.desde_ano
+    so_convertido = (aproximado_ate(outdir, arquivo) or (0, 0)) >= (2024, 1)
+    if desde is None and (so_convertido or not eh_oficial(outdir, arquivo)):
+        desde = 2024
+    if desde is None:
+        return int(args.weeks_back)
+    return (hoje - inicio_se(int(desde), 1)).days // 7 + 1
 
 
 def _counts_for_se(weekly: pd.DataFrame, ano: int, se: int) -> dict[str, Any]:
@@ -86,6 +104,9 @@ def write_validacao(
         f"exames_se_usada: {report.get('exames_se_usada')}",
         f"positivos_se_usada: {report.get('positivos_se_usada')}",
         f"municipios_se_usada: {report.get('municipios_se_usada')}",
+        f"semanas_relidas: {report.get('semanas_relidas')}",
+        f"envio_bloqueado: {report.get('envio_bloqueado')}",
+        *(f"qualidade: {t}" for t in report.get("qualidade") or []),
         f"mirror_dw_ok: {report.get('mirror_dw_ok')}",
         f"mirror_error: {report.get('mirror_error')}",
         f"mirror_rows: {report.get('mirror_rows')}",
@@ -117,6 +138,9 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         "sources_extracted": [],
     }
 
+    semanas = janela_semanas(args, outdir, hoje)
+    report["semanas_relidas"] = semanas
+    _log(f"[ETL] Janela do GAL: {semanas} semanas")
     tcp_ok, host, port = check_dw_tcp(timeout=float(args.tcp_timeout))
     extract_meta: dict[str, Any] = {}
     tests = pos = None
@@ -125,7 +149,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         _log(f"[ETL] DW TCP OK {host}:{port} — extraindo…")
         try:
             extract_meta = run_extract(
-                outdir, weeks_back=args.weeks_back, micro_days=args.micro_days
+                outdir, weeks_back=semanas, micro_days=args.micro_days
             )
             report["fonte_dados"] = "DW:" + str(extract_meta.get("gal_view") or "VW_GAL")
             report["objetos_dw"] = [
@@ -187,6 +211,9 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     # Integração final (reconstrói integrated_weekly)
     code = _run([str(PY), str(ROOT / "lacen_integracao_final_only.py"), "--outdir", str(outdir)])
     report["passos"].append(f"integracao_final:{code}")
+    if code != 0:
+        # Seguir adiante publicaria indicadores calculados sobre a base antiga.
+        raise RuntimeError(f"Integração final falhou (código {code}); nada mais foi atualizado.")
 
     weekly_path = outdir / "integrated_weekly_surveillance.csv"
     weekly = pd.read_csv(weekly_path, low_memory=False) if weekly_path.exists() else pd.DataFrame()
@@ -265,6 +292,11 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         report["positivos_se_usada"] = 0
         report["municipios_se_usada"] = 0
 
+    qualidade = avaliar_qualidade(outdir, hoje)
+    report["envio_bloqueado"] = qualidade.bloqueado
+    report["qualidade"] = qualidade.motivos + qualidade.avisos
+    _log(f"[ETL] {qualidade.texto()}")
+
     if not args.skip_cievs:
         code = _run([
             str(PY), str(ROOT / "scripts" / "enviar_relatorio_cievs.py"), "--dry-run",
@@ -283,6 +315,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="ETL LACEN: DW + SE real")
     ap.add_argument("--outdir", default="saida_pipeline")
     ap.add_argument("--weeks-back", type=int, default=60)
+    ap.add_argument(
+        "--desde-ano", type=int, default=None,
+        help="Relê o GAL desde a SE 1 deste ano (na primeira execução após a correção: 2024)",
+    )
     ap.add_argument("--micro-days", type=int, default=120)
     ap.add_argument("--local-year-min", type=int, default=2024)
     ap.add_argument("--tcp-timeout", type=float, default=3.0)

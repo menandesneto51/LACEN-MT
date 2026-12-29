@@ -42,6 +42,7 @@ from lacen_relatorio_cievs import (  # noqa: E402
     to_telegram_messages,
     to_telegram_unificado,
 )
+from lacen_qualidade import liberar_envio  # noqa: E402
 from enviar_alerta_teste import (  # noqa: E402
     _env,
     _load_dotenv,
@@ -50,14 +51,14 @@ from enviar_alerta_teste import (  # noqa: E402
 )
 
 OUTDIR_DEFAULT = ROOT / "saida_pipeline"
-DRY_RUN_OUT = OUTDIR_DEFAULT / "relatorio_cievs_ultimo.txt"
-DRY_RUN_HTML = OUTDIR_DEFAULT / "relatorio_cievs_ultimo.html"
-SEC_MD = OUTDIR_DEFAULT / "alerta_estrategico_secretario_ultimo.md"
-SEC_HTML = OUTDIR_DEFAULT / "alerta_estrategico_secretario_ultimo.html"
-SEC_QA = OUTDIR_DEFAULT / "alerta_estrategico_qa_ultimo.txt"
-UNI_TXT = OUTDIR_DEFAULT / "alerta_unificado_ultimo.txt"
-UNI_HTML = OUTDIR_DEFAULT / "alerta_unificado_ultimo.html"
-UNI_MD = OUTDIR_DEFAULT / "alerta_unificado_ultimo.md"
+DRY_RUN_OUT = "relatorio_cievs_ultimo.txt"
+DRY_RUN_HTML = "relatorio_cievs_ultimo.html"
+SEC_MD = "alerta_estrategico_secretario_ultimo.md"
+SEC_HTML = "alerta_estrategico_secretario_ultimo.html"
+SEC_QA = "alerta_estrategico_qa_ultimo.txt"
+UNI_TXT = "alerta_unificado_ultimo.txt"
+UNI_HTML = "alerta_unificado_ultimo.html"
+UNI_MD = "alerta_unificado_ultimo.md"
 
 
 def _mask_secrets(text: str) -> str:
@@ -85,12 +86,12 @@ def _enviar_unificado(
     tg_text = to_telegram_unificado(rel)
 
     try:
-        UNI_TXT.parent.mkdir(parents=True, exist_ok=True)
-        UNI_TXT.write_text(subject + "\n" + ("-" * 60) + "\n" + plain + "\n", encoding="utf-8")
-        UNI_HTML.write_text(html_body, encoding="utf-8")
-        UNI_MD.write_text(plain + "\n", encoding="utf-8")
-        print(f"Alerta unificado TXT: {UNI_TXT.relative_to(ROOT)}")
-        print(f"Alerta unificado HTML: {UNI_HTML.relative_to(ROOT)}")
+        args.outdir.mkdir(parents=True, exist_ok=True)
+        (args.outdir / UNI_TXT).write_text(subject + "\n" + ("-" * 60) + "\n" + plain + "\n", encoding="utf-8")
+        (args.outdir / UNI_HTML).write_text(html_body, encoding="utf-8")
+        (args.outdir / UNI_MD).write_text(plain + "\n", encoding="utf-8")
+        print(f"Alerta unificado TXT: {args.outdir / UNI_TXT}")
+        print(f"Alerta unificado HTML: {args.outdir / UNI_HTML}")
     except OSError as e:
         print(f"Aviso: não gravou alerta unificado ({e})")
 
@@ -144,13 +145,13 @@ def _enviar_legado(
         sec_subj, sec_plain, sec_html = pack["subject"], pack["plain"], pack["html"]
         sec_tg = pack["telegram"]
         try:
-            SEC_MD.parent.mkdir(parents=True, exist_ok=True)
-            SEC_MD.write_text(sec_plain + "\n", encoding="utf-8")
-            SEC_HTML.write_text(sec_html, encoding="utf-8")
-            SEC_QA.write_text(pack["qa"].log + "\n", encoding="utf-8")
-            print(f"Alerta estratégico MD: {SEC_MD.relative_to(ROOT)}")
-            print(f"Alerta estratégico HTML: {SEC_HTML.relative_to(ROOT)}")
-            print(f"QA estratégico: {SEC_QA.relative_to(ROOT)} · ok={pack['qa'].ok}")
+            args.outdir.mkdir(parents=True, exist_ok=True)
+            (args.outdir / SEC_MD).write_text(sec_plain + "\n", encoding="utf-8")
+            (args.outdir / SEC_HTML).write_text(sec_html, encoding="utf-8")
+            (args.outdir / SEC_QA).write_text(pack["qa"].log + "\n", encoding="utf-8")
+            print(f"Alerta estratégico MD: {args.outdir / SEC_MD}")
+            print(f"Alerta estratégico HTML: {args.outdir / SEC_HTML}")
+            print(f"QA estratégico: {args.outdir / SEC_QA} · ok={pack['qa'].ok}")
         except OSError as e:
             print(f"Aviso: não gravou alerta estratégico ({e})")
 
@@ -200,8 +201,8 @@ def _enviar_legado(
         print("-" * 60)
 
         try:
-            DRY_RUN_OUT.parent.mkdir(parents=True, exist_ok=True)
-            DRY_RUN_OUT.write_text(
+            args.outdir.mkdir(parents=True, exist_ok=True)
+            (args.outdir / DRY_RUN_OUT).write_text(
                 subject
                 + "\n"
                 + ("-" * 60)
@@ -211,9 +212,9 @@ def _enviar_legado(
                 + tg_text,
                 encoding="utf-8",
             )
-            DRY_RUN_HTML.write_text(html_body, encoding="utf-8")
-            print(f"Prévia CIEVS: {DRY_RUN_OUT.relative_to(ROOT)}")
-            print(f"HTML CIEVS: {DRY_RUN_HTML.relative_to(ROOT)}")
+            (args.outdir / DRY_RUN_HTML).write_text(html_body, encoding="utf-8")
+            print(f"Prévia CIEVS: {args.outdir / DRY_RUN_OUT}")
+            print(f"HTML CIEVS: {args.outdir / DRY_RUN_HTML}")
         except OSError as e:
             print(f"Aviso: não gravou prévia CIEVS ({e})")
 
@@ -305,6 +306,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Não tentar DW; usa apenas saida_pipeline",
     )
+    parser.add_argument(
+        "--forcar-envio",
+        action="store_true",
+        help="Envia mesmo com a verificação de qualidade bloqueando (após conferência)",
+    )
     args = parser.parse_args(argv)
 
     modo_unificado = not args.legado
@@ -315,6 +321,9 @@ def main(argv: list[str] | None = None) -> int:
     _load_dotenv(ROOT.parent / "Sentinela" / ".env")
 
     outdir = args.outdir if args.outdir.is_absolute() else (ROOT / args.outdir)
+    args.outdir = outdir
+    if not args.dry_run and not liberar_envio(outdir, args.forcar_envio):
+        return 4
     prefer_dw = not args.no_dw
     sources = load_relatorio_sources(outdir, prefer_dw=prefer_dw)
     print(

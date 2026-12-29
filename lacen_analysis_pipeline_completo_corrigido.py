@@ -46,7 +46,9 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from etl.calendario import ARQUIVOS, registrar
 from etl.epi_week import series_to_epi, shift_se
+from lacen_resultado import classificar_resultado
 
 # -----------------------------------------------------------------------------
 # Configuração geral
@@ -73,25 +75,6 @@ TEXT_COLS_BASE = [
 ]
 ID_CANDIDATES = ["Sequencial", "Codigo_Amostra", "Requisicao", "Num_Interno"]
 
-POSITIVE_TERMS = [
-    r"\bdetect[aá]vel\b",
-    r"\breagente\b",
-    r"\bpositivo\b",
-    r"\bpresente\b",
-    r"\bmtb detectado\b",
-    r"\bdetected\b",
-    r"\bresistente\b",
-    r"\bpositiva\b",
-]
-NEGATIVE_TERMS = [
-    r"n[aã]o\s+detect[aá]vel",
-    r"n[aã]o\s+reagente",
-    r"\bnegativo\b",
-    r"\bausente\b",
-    r"\bnot detected\b",
-    r"\bnegativa\b",
-    r"\bsens[ií]vel\b",  # útil para resistência antimicrobiana
-]
 TRACE_TERMS = [r"\btra[cç]o?s\b", r"trace"]
 INCONCLUSIVE_TERMS = [
     r"inconclus",
@@ -379,12 +362,13 @@ def classify_outcome(value: str, target: str) -> str:
         return "susceptible"
     if target == "rifampicina" and re.search(r"resistente", value_norm, flags=re.I):
         return "resistant"
+    leitura = classificar_resultado([value])
+    if leitura == "positivo":
+        return "positive"
     if any(re.search(p, value_norm, flags=re.I) for p in INCONCLUSIVE_TERMS):
         return "inconclusive"
-    if any(re.search(p, value_norm, flags=re.I) for p in NEGATIVE_TERMS):
+    if leitura == "negativo":
         return "negative"
-    if any(re.search(p, value_norm, flags=re.I) for p in POSITIVE_TERMS):
-        return "positive"
     if re.fullmatch(r"[-+]?\d+[\d,\.]*", value_norm):
         return "numeric"
     return "other_text"
@@ -998,6 +982,8 @@ def write_dataframe(df: pd.DataFrame, path: Path) -> None:
         df.to_parquet(path, index=False)
     else:
         df.to_csv(path, index=False, encoding="utf-8-sig")
+        if path.name in ARQUIVOS:
+            registrar(path.parent, path.name)
 
 
 def build_readme(outdir: Path, args: argparse.Namespace, processed_files: List[str], summary: Dict[str, int]) -> None:

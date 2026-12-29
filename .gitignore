@@ -62,6 +62,7 @@ saida_pipeline/*
 !saida_pipeline/staging_dw/cruzamento_sih_sia_top_mun.csv
 !saida_pipeline/staging_dw/sih_mun_cid_familia_agg.csv
 !saida_pipeline/staging_dw/sia_mun_cid_familia_agg.csv
+!saida_pipeline/calendario_se.json
 !saida_pipeline/integrated_weekly_surveillance.csv
 !saida_pipeline/integrated_alerts.csv
 !saida_pipeline/integrated_annual_summary.csv

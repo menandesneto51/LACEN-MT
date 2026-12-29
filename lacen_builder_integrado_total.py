@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from etl.calendario import registrar
 from etl.epi_week import series_to_epi, shift_se
 
 def log_step(msg):
@@ -476,6 +477,7 @@ def build_climate_weekly(climate_path, outdir):
     ).reset_index()
 
     weekly.to_csv(Path(outdir) / "climate_weekly_municipio.csv", index=False, encoding="utf-8-sig")
+    registrar(outdir, "climate_weekly_municipio.csv")
     return weekly
 
 def build_sinan_weekly(sinan_path, outdir):
@@ -562,6 +564,7 @@ def build_sinan_weekly(sinan_path, outdir):
     if not weekly.empty:
         weekly = weekly.groupby(["epi_year","epi_week","ano","target","municipio"], dropna=False).sum(numeric_only=True).reset_index()
         weekly.to_csv(Path(outdir) / "sinan_weekly_municipio.csv", index=False, encoding="utf-8-sig")
+        registrar(outdir, "sinan_weekly_municipio.csv")
     if not demo.empty:
         demo = demo.groupby(["ano","target","municipio","sexo","faixa_etaria","raca_cor","escolaridade"], dropna=False).sum(numeric_only=True).reset_index()
         demo.to_csv(Path(outdir) / "sinan_demo.csv", index=False, encoding="utf-8-sig")
@@ -655,6 +658,7 @@ def build_sim_weekly(sim_path, outdir):
     if not weekly.empty:
         weekly = weekly.groupby(["epi_year","epi_week","ano","target","municipio"], dropna=False).sum(numeric_only=True).reset_index()
         weekly.to_csv(Path(outdir) / "sim_weekly_municipio.csv", index=False, encoding="utf-8-sig")
+        registrar(outdir, "sim_weekly_municipio.csv")
     if not demo.empty:
         demo = demo.groupby(["ano","target","municipio","sexo","faixa_etaria","raca_cor","escolaridade"], dropna=False).sum(numeric_only=True).reset_index()
         demo.to_csv(Path(outdir) / "sim_demo.csv", index=False, encoding="utf-8-sig")
@@ -1137,6 +1141,7 @@ def main():
                 weekly[f"{col}_lag{lag}"] = weekly.groupby(["target","municipio"], dropna=False)[col].shift(lag)
 
     weekly.to_csv(outdir / "integrated_weekly_surveillance.csv", index=False, encoding="utf-8-sig")
+    registrar(outdir, "integrated_weekly_surveillance.csv")
 
     # enrich alerts
     if not alerts.empty:
@@ -1145,6 +1150,7 @@ def main():
             on=["epi_year","epi_week","target","municipio"], how="left"
         )
         alerts2.to_csv(outdir / "integrated_alerts.csv", index=False, encoding="utf-8-sig")
+        registrar(outdir, "integrated_alerts.csv")
 
     # summary tables
     summary = weekly.groupby(["target","municipio"], dropna=False).agg(

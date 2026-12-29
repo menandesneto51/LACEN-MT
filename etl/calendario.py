@@ -8,6 +8,7 @@ contém 6 dos 7 dias e anota até quando a conversão é aproximada.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -16,6 +17,7 @@ import pandas as pd
 from etl.epi_week import iso_para_se
 
 REGISTRO = "calendario_se.json"
+BACKUP = "backup_iso"
 
 # arquivo → colunas (ano, semana)
 ARQUIVOS: dict[str, tuple[str, str]] = {
@@ -26,6 +28,7 @@ ARQUIVOS: dict[str, tuple[str, str]] = {
     "sinan_weekly_municipio.csv": ("epi_year", "epi_week"),
     "sim_weekly_municipio.csv": ("epi_year", "epi_week"),
     "integrated_weekly_surveillance.csv": ("epi_year", "epi_week"),
+    "integrated_alerts.csv": ("epi_year", "epi_week"),
     "alerta_historico.csv": ("epi_year", "epi_week"),
     "alerta_emergencia_historico.csv": ("ano_se", "semana_epidemiologica"),
 }
@@ -78,7 +81,7 @@ def converter_iso(df: pd.DataFrame, ano: str = "epi_year", semana: str = "epi_we
 
 
 def migrar_arquivos(outdir: Path | str) -> list[str]:
-    """Converte, uma vez, todo arquivo semanal ainda em calendário ISO."""
+    """Converte, uma vez, todo arquivo semanal ainda em ISO; o original vai para backup_iso/."""
     outdir = Path(outdir)
     feitos = []
     for nome, (ano, semana) in ARQUIVOS.items():
@@ -88,6 +91,11 @@ def migrar_arquivos(outdir: Path | str) -> list[str]:
         df = pd.read_csv(p, low_memory=False, encoding="utf-8-sig")
         if not {ano, semana} <= set(df.columns):
             continue
+        copia = outdir / BACKUP
+        copia.mkdir(exist_ok=True)
+        for original in (p, p.with_suffix(".parquet")):
+            if original.exists() and not (copia / original.name).exists():
+                shutil.copy2(original, copia / original.name)
         df = converter_iso(df, ano, semana)
         validas = df[[ano, semana]].dropna()
         ultima = max(map(tuple, validas.drop_duplicates().astype(int).to_numpy()), default=None)
