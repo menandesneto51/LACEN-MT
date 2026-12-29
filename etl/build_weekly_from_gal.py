@@ -27,6 +27,9 @@ _TARGET_RULES = [
     (r"\bzika\b", "zika"),
     (r"chikung", "chikungunya"),
     (r"oropouche", "oropouche"),
+    (r"mayaro", "mayaro"),
+    (r"nilo\s*ocidental", "febre_nilo_ocidental"),
+    (r"saint\s*louis", "encefalite_saint_louis"),
     (r"febre\s*amarela", "febre_amarela"),
     (r"influenza", "influenza"),
     (r"sars\s*cov|covid", "sars_cov_2"),
@@ -50,13 +53,36 @@ def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
+# Exames que não nomeiam a doença: valem para o agravo do pedido, se compatível.
+_EXAMES_GENERICOS = [
+    (r"v[ií]rus\s+respirat", {"influenza", "sars_cov_2"}),
+    (r"arbov[ií]rus", {"dengue", "zika", "chikungunya"}),
+    (r"v[ií]rus,\s*biologia", None),  # None = qualquer agravo
+    (r"bact[eé]rias|fungos|criptococos", {"meningite"}),
+]
+
+
+def _pela_regra(texto: str) -> str | None:
+    return next((alvo for pat, alvo in _TARGET_RULES if re.search(pat, texto)), None)
+
+
+def _slug(texto: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", texto).strip("_")[:80]
+
+
 def infer_target(agravo: object, exame: object = "") -> str:
-    blob = f"{agravo or ''} {exame or ''}".casefold()
-    for pat, tgt in _TARGET_RULES:
-        if re.search(pat, blob, flags=re.I):
-            return tgt
-    blob = re.sub(r"[^a-z0-9]+", "_", blob).strip("_")
-    return blob[:80] if blob else "nao_classificado"
+    """Alvo pelo exame feito; o agravo do pedido só decide quando o exame não nomeia a doença."""
+    pedido, feito = str(agravo or "").casefold().strip(), str(exame or "").casefold().strip()
+    alvo = _pela_regra(feito)
+    if alvo:
+        return alvo
+    do_pedido = _pela_regra(pedido)
+    if do_pedido and feito:
+        for pat, compativeis in _EXAMES_GENERICOS:
+            if re.search(pat, feito) and (compativeis is None or do_pedido in compativeis):
+                return do_pedido
+        return _slug(feito) or do_pedido
+    return do_pedido or _slug(f"{pedido} {feito}") or "nao_classificado"
 
 
 def _exame_conta_positividade(exame: str, metodologia: str, agravo: str) -> bool:

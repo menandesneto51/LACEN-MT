@@ -38,7 +38,7 @@ def familia_agravo(target: object) -> str:
         return "tuberculose"
     if "hepatite" in t:
         return "hepatite"
-    if any(x in t for x in ("dengue", "zika", "chikungunya", "oropouche", "mayaro", "febre_amarela")):
+    if any(x in t for x in ("dengue", "zika", "chikungunya", "oropouche", "mayaro", "febre_amarela", "nilo_ocidental", "saint_louis")):
         return "arbovirose"
     if any(x in t for x in ("influenza", "sars_cov", "covid", "respirat", "virus_respiratorio")):
         return "respiratorio"

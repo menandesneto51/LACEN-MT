@@ -36,6 +36,7 @@ Na primeira execução com esta versão o ETL relê o GAL desde 2024, porque os 
 
 ### Regras de cálculo
 - **Resultado:** uma única leitura (`lacen_resultado.py`) em todo o sistema.
+- **Agravo:** cada exame conta pelo que foi testado, não pelo agravo do pedido. Exame que não nomeia a doença (painel respiratório, pesquisa ZDC) segue o pedido quando é compatível.
 - **SINAN:** semana sem carga aparece como indisponível, nunca como zero, e não gera cobrança a município.
 - **Municípios:** só os 142 de MT entram em rankings e alertas; os demais ficam em `exames_fora_mt.csv`.
 - **Previsões:** só são publicadas quando passam no teste com semanas que o modelo não viu (AUC ≥ 0,70 e melhor que repetir a média recente). O resultado fica em `ml_backtest_summary.csv`. A previsão de silêncio está suspensa.
