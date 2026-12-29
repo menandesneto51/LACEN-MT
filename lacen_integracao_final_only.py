@@ -11,45 +11,14 @@ import pandas as pd
 from etl.calendario import aproximado_ate, migrar_arquivos, registrar
 from etl.epi_week import shift_se
 from lacen_municipios import separar_mt
-from lacen_sinan import Cobertura
+from lacen_indicadores import (
+    completar_populacao, limitar_risco_sem_evidencia, resumo_anual, sem_repetir_notificacao,
+)
+from lacen_sinan import Cobertura, agravo_sinan, map_lacen_target_to_sinan
 
 
 def log(msg: str) -> None:
     print(msg, flush=True)
-
-
-def map_lacen_target_to_sinan(target: object) -> str:
-    """Alinha alvo laboratorial LACEN ao agravo SINAN (ex.: tuberculose_lf_lam → tuberculose)."""
-    t = str(target or "").casefold().strip()
-    if not t or t in {"nan", "none"}:
-        return ""
-    rules = (
-        ("dengue", "dengue"),
-        ("zika", "zika"),
-        ("chikungunya", "chikungunya"),
-        ("oropouche", "oropouche"),
-        ("febre_amarela", "febre_amarela"),
-        ("hantavirus", "hantavirus"),
-        ("leptosp", "leptospirose"),
-        ("rubeola", "rubeola"),
-        ("sarampo", "sarampo"),
-        ("meningite", "meningite"),
-        ("tuberculose", "tuberculose"),
-        ("baciloscopia", "tuberculose"),
-        ("rifampicina", "tuberculose"),
-        ("hanseniase", "hanseniase"),
-        ("malaria", "malaria"),
-        ("hiv", "hiv"),
-        ("sifilis", "sifilis"),
-        ("hepatite", "hepatite"),
-        ("influenza", "influenza"),
-        ("sars_cov", "covid19"),
-        ("covid", "covid19"),
-    )
-    for needle, agravo in rules:
-        if needle in t:
-            return agravo
-    return ""
 
 
 def prepare_sinan_for_join(sinan: pd.DataFrame) -> pd.DataFrame:
@@ -63,7 +32,7 @@ def prepare_sinan_for_join(sinan: pd.DataFrame) -> pd.DataFrame:
     s["epi_year"] = pd.to_numeric(s["epi_year"], errors="coerce")
     s["epi_week"] = pd.to_numeric(s["epi_week"], errors="coerce")
     s["municipio"] = s["municipio"].astype(str).str.strip().str.upper()
-    s["agravo_sinan"] = s["target"].astype(str).str.strip().str.casefold()
+    s["agravo_sinan"] = s["target"].map(agravo_sinan)
     return (
         s.groupby(["epi_year", "epi_week", "municipio", "agravo_sinan"], as_index=False)
         .agg(
@@ -92,7 +61,7 @@ def prepare_sim_for_join(sim: pd.DataFrame) -> pd.DataFrame:
     if s.empty:
         return pd.DataFrame(columns=["epi_year", "epi_week", "municipio", "agravo_sinan", "obitos_sim"])
     s["municipio"] = s["municipio"].astype(str).str.strip().str.upper()
-    s["agravo_sinan"] = s["target"].astype(str).str.strip().str.casefold()
+    s["agravo_sinan"] = s["target"].map(agravo_sinan)
     return (
         s.groupby(["epi_year", "epi_week", "municipio", "agravo_sinan"], as_index=False)
         .agg(obitos_sim=("obitos_sim", "sum"))
@@ -276,6 +245,8 @@ def main():
     if "ano" not in pop.columns:
         raise ValueError("populacao_municipio.csv sem coluna 'ano'.")
     pop["ano"] = pd.to_numeric(pop["ano"], errors="coerce")
+    # Ano sem estimativa publicada usa a última população conhecida.
+    pop = completar_populacao(pop, weekly["ano"].dropna().astype(int).unique())
     weekly = weekly.merge(pop[["municipio", "ano", "populacao"]], on=["municipio", "ano"], how="left")
 
     weekly["municipio"] = weekly["municipio"].astype(str).str.strip().str.upper()
@@ -313,6 +284,8 @@ def main():
     ]
     weekly = weekly.merge(pares, on=["agravo_sinan", "epi_year", "epi_week"], how="left")
     weekly["notificacoes"] = weekly["notificacoes"].fillna(0).where(weekly["sinan_disponivel"])
+
+    weekly = sem_repetir_notificacao(weekly)
 
     weekly = weekly.merge(climate, on=["municipio", "epi_year", "epi_week"], how="left")
     weekly = weekly.merge(municipal_master, on="municipio", how="left")
@@ -402,17 +375,7 @@ def main():
         alerts.to_csv(outdir / "integrated_alerts.csv", index=False, encoding="utf-8-sig")
         registrar(outdir, "integrated_alerts.csv", aproximado_ate(outdir, "weekly_alerts.csv"))
 
-    annual = weekly.groupby(["ano", "target"], dropna=False).agg(
-        testes=("tests", "sum"),
-        positivos=("positives", "sum"),
-        notificacoes=("notificacoes", "sum"),
-        obitos=("obitos_sim", "sum"),
-        populacao=("populacao", "sum"),
-        positividade_media=("positividade", "mean"),
-        risco_max=("risco_composto", "max"),
-    ).reset_index()
-    annual["incidencia_100k"] = np.where(annual["populacao"] > 0, annual["positivos"] / annual["populacao"] * 100000, np.nan)
-    annual["mortalidade_100k"] = np.where(annual["populacao"] > 0, annual["obitos"] / annual["populacao"] * 100000, np.nan)
+    annual = resumo_anual(weekly, pop)
     annual.to_csv(outdir / "integrated_annual_summary.csv", index=False, encoding="utf-8-sig")
 
     target_mun = weekly.groupby(["target", "municipio"], dropna=False).agg(
@@ -432,8 +395,9 @@ def main():
         positives=("positives", "sum"),
         notificacoes=("notificacoes", "sum"),
         obitos=("obitos_sim", "sum"),
-        populacao=("populacao", "sum")
     ).reset_index()
+    # A população do estado entra uma vez por ano, não uma vez por linha.
+    state["populacao"] = state["epi_year"].map(pop.groupby("ano")["populacao"].sum())
     state["positividade"] = np.where(state["tests"] > 0, state["positives"] / state["tests"], np.nan)
     state["incidencia_100k"] = np.where(state["populacao"] > 0, state["positives"] / state["populacao"] * 100000, np.nan)
 
@@ -478,6 +442,14 @@ def main():
     log("[FINAL] Integração final concluída com sucesso.")
 
 
+_NIVEIS = ["habitual", "atencao", "alerta", "alto_alerta"]
+
+
+def _nivel_maximo(niveis: pd.Series) -> str:
+    """Nível mais grave (a ordem alfabética punha "habitual" acima de "alerta")."""
+    return max((n for n in niveis.astype(str) if n in _NIVEIS), key=_NIVEIS.index, default="")
+
+
 def write_territorial_intelligence(weekly: pd.DataFrame, outdir: Path) -> None:
     """Gera CSVs de municípios em risco, silenciosos e taxa de utilização do LACEN."""
     df = weekly.copy()
@@ -508,7 +480,7 @@ def write_territorial_intelligence(weekly: pd.DataFrame, outdir: Path) -> None:
         risco_max=("risco_composto", "max"),
         positividade_media=("positividade", "mean"),
         solicitacoes_100k_media=("solicitacoes_100k", "mean"),
-        nivel_risco_max=("nivel_risco", lambda s: s.astype(str).max() if len(s) else ""),
+        nivel_risco_max=("nivel_risco", _nivel_maximo),
     ).reset_index()
 
     mun_target["positividade_media"] = np.where(
@@ -586,6 +558,7 @@ def write_territorial_intelligence(weekly: pd.DataFrame, outdir: Path) -> None:
             "ambos",
         ),
     )
+    risco = limitar_risco_sem_evidencia(risco)
     risco = risco.sort_values(["score_risco_territorial", "risco_max"], ascending=False)
     risco.to_csv(outdir / "municipios_em_risco.csv", index=False, encoding="utf-8-sig")
 

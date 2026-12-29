@@ -21,7 +21,7 @@ Em `saida_pipeline/`, após a integração final (ou `gerar_inteligencia_territo
 python -m streamlit run lacen_dashboard_integrado_total.py
 ```
 
-Primeira aba: **Sobre o sistema** (explicação, cálculos, KPIs do filtro lateral e atalhos de navegação). Demais módulos: Visão executiva, Vigilância laboratorial, Territórios prioritários, Integração epidemiológica, Predição e alertas, Dados e qualidade.
+Primeira aba: **Sobre o sistema** (explicação, cálculos, KPIs do filtro lateral e atalhos de navegação). Demais módulos: Visão executiva, Indicadores, Vigilância laboratorial, Territórios prioritários, Integração epidemiológica, Predição e alertas, Dados e qualidade.
 
 ## ETL DW + SE real
 A base semanal (`integrated_weekly_surveillance`) e os alertas devem refletir a **semana epidemiológica do calendário** (última SE completa vs `hoje`, no calendário oficial do Ministério da Saúde: domingo a sábado), não um recorte antigo preso em SE20/SE21.
@@ -40,6 +40,13 @@ Na primeira execução com esta versão o ETL relê o GAL desde 2024, porque os 
 - **SINAN:** semana sem carga aparece como indisponível, nunca como zero, e não gera cobrança a município.
 - **Municípios:** só os 142 de MT entram em rankings e alertas; os demais ficam em `exames_fora_mt.csv`.
 - **Previsões:** só são publicadas quando passam no teste com semanas que o modelo não viu (AUC ≥ 0,70 e melhor que repetir a média recente). O resultado fica em `ml_backtest_summary.csv`. A previsão de silêncio está suspensa.
+
+- **Notificação:** cada notificação do SINAN fica em um exame só; antes se repetia em todos os exames do agravo.
+- **Taxas:** a população do estado entra uma vez por ano. Ano sem estimativa usa a última conhecida.
+- **Risco:** município sem positivo e sem notificação em 8 semanas não passa de Moderado.
+
+### Módulo Indicadores
+Calculado por `lacen_indicadores.py` direto sobre a base disponível, sem depender da data de hoje nem do DW: exames por 100 mil e positividade com IC 95%, regularidade do envio por município, exames por notificação, canal endêmico das notificações e completude das bases.
 
 ### Verificação antes do envio
 `python lacen_qualidade.py` diz se a base está apta. Os scripts de alerta fazem a mesma verificação e não enviam se a base estiver no calendário antigo, se o GAL tiver mais de 2 semanas de atraso ou se a positividade despencar. Depois de conferir os números, uma pessoa pode liberar com `--forcar-envio`.

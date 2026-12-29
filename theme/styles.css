@@ -371,3 +371,11 @@ footer { visibility: hidden; }
   .sis-logo-banner img { max-height: 72px; }
   .sis-logo-vigi img { height: 56px; }
 }
+
+/* Etiquetas dos filtros: texto claro sobre o azul institucional */
+[data-testid="stMultiSelect"] [data-baseweb="tag"],
+[data-testid="stMultiSelect"] [data-baseweb="tag"] *,
+[data-testid="stMultiSelectTagsContainer"] span,
+[data-testid="stMultiSelectTagsContainer"] span * {
+  color: #ffffff !important;
+}

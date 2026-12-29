@@ -8,6 +8,9 @@ from collections import defaultdict
 from pathlib import Path
 
 
+_NIVEIS = ["habitual", "atencao", "alerta", "alto_alerta"]
+
+
 def to_float(x, default=0.0):
     try:
         if x is None or x == "":
@@ -134,7 +137,7 @@ def main():
             "risco_max": max(riscos) if riscos else 0.0,
             "positividade_media": pos_media if not math.isnan(pos_media) else "",
             "solicitacoes_100k_media": sum(sol) / len(sol) if sol else "",
-            "nivel_risco_max": max(niveis) if niveis else "",
+            "nivel_risco_max": max(niveis, key=lambda n: _NIVEIS.index(n) if n in _NIVEIS else -1) if niveis else "",
             "taxa_utilizacao": taxa if not math.isnan(taxa) else "",
             "silencio_laboratorial": silencio,
             "baixo_uso_lacen": baixo,
@@ -218,13 +221,18 @@ def main():
             bp = "Baixo"
         order = {"Baixo": 0, "Moderado": 1, "Alto": 2, "Crítico": 3}
         br = ba if order[ba] >= order[bp] else bp
+        criterio = "absoluto" if order[ba] > order[bp] else ("percentil" if order[bp] > order[ba] else "ambos")
+        # Sem positivo nem notificação na janela, não passa de Moderado.
+        if not r["positives_8sem"] and not r["notificacoes_8sem"]:
+            if order[br] > order["Moderado"]:
+                br, criterio = "Moderado", "sem positivo nem notificação"
+            if r["faixa_risco"] in ("alerta", "alto_alerta"):
+                r["faixa_risco"] = "atencao"
         r["banda_absoluta"] = ba
         r["percentil_estadual"] = round(pct, 1)
         r["banda_percentil"] = bp
         r["banda_risco"] = br
-        r["criterio_banda"] = (
-            "absoluto" if order[ba] > order[bp] else ("percentil" if order[bp] > order[ba] else "ambos")
-        )
+        r["criterio_banda"] = criterio
 
     # Atividade recente/histórica por município
     recent_by_mun: dict[str, dict] = defaultdict(lambda: {"tests": 0.0, "notif": 0.0, "positives": 0.0, "alvos": set()})

@@ -20,6 +20,47 @@ def _dias(se: SE) -> int:
     return inicio_se(*se).toordinal()
 
 
+def map_lacen_target_to_sinan(target: object) -> str:
+    """Alinha alvo laboratorial LACEN ao agravo SINAN (ex.: tuberculose_lf_lam → tuberculose)."""
+    t = str(target or "").casefold().strip()
+    if not t or t in {"nan", "none"}:
+        return ""
+    rules = (
+        ("dengue", "dengue"),
+        ("zika", "zika"),
+        ("chikungunya", "chikungunya"),
+        ("oropouche", "oropouche"),
+        ("febre_amarela", "febre_amarela"),
+        ("hantavirus", "hantavirus"),
+        ("leptosp", "leptospirose"),
+        ("rubeola", "rubeola"),
+        ("sarampo", "sarampo"),
+        ("meningite", "meningite"),
+        ("tuberculose", "tuberculose"),
+        ("baciloscopia", "tuberculose"),
+        ("rifampicina", "tuberculose"),
+        ("hansen", "hanseniase"),
+        ("leishman", "leishmaniose"),
+        ("chagas", "chagas"),
+        ("malaria", "malaria"),
+        ("hiv", "hiv"),
+        ("sifilis", "sifilis"),
+        ("hepatite", "hepatite"),
+        ("influenza", "influenza"),
+        ("sars_cov", "covid19"),
+        ("covid", "covid19"),
+    )
+    for needle, agravo in rules:
+        if needle in t:
+            return agravo
+    return ""
+
+
+def agravo_sinan(alvo: object) -> str:
+    """Nome único do agravo, venha ele do SINAN, do SIM ou do GAL."""
+    return map_lacen_target_to_sinan(alvo) or str(alvo or "").strip().casefold()
+
+
 class Cobertura:
     """Última SE carregada de cada agravo.
 
@@ -35,7 +76,7 @@ class Cobertura:
             return
         col = "notificacoes_sinan" if "notificacoes_sinan" in sinan.columns else "notificacoes"
         s = pd.DataFrame({
-            "agravo": sinan["target"].astype(str).str.strip().str.casefold(),
+            "agravo": sinan["target"].map(agravo_sinan),
             "y": pd.to_numeric(sinan["epi_year"], errors="coerce"),
             "w": pd.to_numeric(sinan["epi_week"], errors="coerce"),
             "n": pd.to_numeric(sinan[col], errors="coerce"),
@@ -58,7 +99,7 @@ class Cobertura:
         return cls(pd.read_csv(p, low_memory=False, encoding="utf-8-sig") if p.exists() else None)
 
     def ate(self, agravo: str) -> Optional[SE]:
-        return self.por_agravo.get(str(agravo or "").strip().casefold())
+        return self.por_agravo.get(agravo_sinan(agravo))
 
     def disponivel(self, agravo: str, ano: int, semana: int) -> bool:
         ate = self.ate(agravo)

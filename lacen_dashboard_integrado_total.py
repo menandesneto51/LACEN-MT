@@ -27,10 +27,14 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from etl.calendario import ARQUIVOS, converter_iso, eh_oficial
+from etl.calendario import ARQUIVOS, aproximado_ate, converter_iso, eh_oficial
 from etl.epi_week import inicio_se
 from lacen_auth import auth_sidebar_status, require_auth
+from lacen_indicadores import (
+    limitar_risco_sem_evidencia, preencher_taxas, resumo_anual, sem_repetir_notificacao,
+)
 from lacen_municipios import sem_municipios_de_fora
+from lacen_painel_indicadores import render as render_indicadores
 from lacen_qualidade import avaliar as avaliar_qualidade
 from lacen_sinan import Cobertura
 from lacen_theme import footer_institucional, hero, inject_theme, meta_bar
@@ -583,13 +587,18 @@ def _corrigir_tabela(folder: str, filename: str, df: pd.DataFrame) -> pd.DataFra
         df = df.assign(sinan_disponivel=[tem[k] for k in chaves])
         if "notificacoes" in df.columns:
             df["notificacoes"] = to_num(df["notificacoes"]).where(df["sinan_disponivel"])
+    if filename == CORE_FILES["weekly"]:
+        df = preencher_taxas(sem_repetir_notificacao(df), _load_one_table(folder, OPTIONAL_FILES["population"]))
+    if filename == OPTIONAL_FILES["municipios_risco"]:
+        df = limitar_risco_sem_evidencia(df)
     return df
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
 def _diagnostico(folder: str) -> tuple[list[str], list[str]]:
+    """(o que muda a interpretação, o que é contexto). Base desatualizada é só contexto."""
     q = avaliar_qualidade(folder)
-    return q.motivos, q.avisos
+    return [m for m in q.motivos if m not in q.atualizacao], q.atualizacao + q.avisos
 
 
 @st.cache_data(show_spinner=False)
@@ -604,6 +613,15 @@ def _load_one_table(folder: str, filename: str) -> Optional[pd.DataFrame]:
     except Exception:
         return None
     return _corrigir_tabela(folder, filename, df)
+
+
+@st.cache_data(show_spinner=False)
+def _anual(folder: str) -> pd.DataFrame:
+    """Resumo anual a partir da base semanal, com a população do estado contada uma vez."""
+    semanal, pop = _load_one_table(folder, CORE_FILES["weekly"]), _load_one_table(folder, OPTIONAL_FILES["population"])
+    if semanal is None or pop is None:
+        return pd.DataFrame()
+    return harmonize_annual(resumo_anual(harmonize_weekly(semanal), pop))
 
 
 @st.cache_data(show_spinner=False)
@@ -1619,7 +1637,7 @@ except Exception as exc:
     st.stop()
 
 alerts = data["alerts"].copy() if data["alerts"] is not None else pd.DataFrame()
-annual = harmonize_annual(data["annual"]) if data["annual"] is not None else pd.DataFrame()
+annual = _anual(folder)
 summary_mun = data["summary_mun"].copy() if data["summary_mun"] is not None else pd.DataFrame()
 
 # Optionals leves (startup)
@@ -1820,6 +1838,7 @@ default_chart_targets = top_targets_by_volume(
 MODULOS = [
     "Sobre o sistema",
     "Visão executiva",
+    "Indicadores",
     "Vigilância laboratorial",
     "Territórios prioritários",
     "Integração epidemiológica",
@@ -1936,6 +1955,10 @@ if modulo == "Sobre o sistema":
         st.info(
             "**Visão executiva** — KPIs do período, fila operacional "
             "e prioridades (o quê / onde / o que fazer)."
+        )
+        st.info(
+            "**Indicadores** — exames por 100 mil, regularidade do envio, "
+            "exames por notificação, canal endêmico e completude."
         )
         st.info(
             "**Vigilância laboratorial** — séries de volume, positividade, "
@@ -2700,6 +2723,16 @@ elif modulo == "Visão executiva":
                 "Arquivo `municipios_em_risco.csv` ainda não gerado. "
                 "Rode `python lacen_integracao_final_only.py` para atualizar a inteligência territorial."
             )
+
+
+# =============================================================================
+# Módulo: Indicadores
+# =============================================================================
+elif modulo == "Indicadores":
+    # Ano contra ano só vale quando os dois períodos vieram da mesma leitura do DW.
+    _positividade = OPTIONAL_FILES["positivity_weekly_raw"]
+    _comparar = eh_oficial(folder, _positividade) and (aproximado_ate(folder, _positividade) or (0, 0)) < (2024, 1)
+    render_indicadores(weekly, _comparar, lambda chave: get_optional(folder, chave))
 
 
 # =============================================================================
@@ -4171,7 +4204,7 @@ elif modulo == "Dados e qualidade":
                         y="notificacoes",
                         color="target",
                         markers=True,
-                        title="Notificações anuais por agravo/alvo",
+                        title="Notificações anuais (semanas com exame no LACEN)",
                     )
                     safe_plotly(fig, "Notificações anuais")
                 with c4:
@@ -4181,7 +4214,7 @@ elif modulo == "Dados e qualidade":
                         y="incidencia_100k",
                         color="target",
                         markers=True,
-                        title="Incidência anual por 100 mil",
+                        title="Exames positivos por 100 mil habitantes, por ano",
                     )
                     safe_plotly(fig, "Incidência anual")
 

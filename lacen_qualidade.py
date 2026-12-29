@@ -29,6 +29,7 @@ MIN_EXAMES_AGRAVO = 100
 class Qualidade:
     motivos: list[str] = field(default_factory=list)
     avisos: list[str] = field(default_factory=list)
+    atualizacao: list[str] = field(default_factory=list)  # motivos que são só base desatualizada
 
     @property
     def bloqueado(self) -> bool:
@@ -57,6 +58,7 @@ def avaliar(outdir: Path | str, hoje: Optional[date] = None) -> Qualidade:
         q.motivos.append(
             "A base foi gerada antes da correção (semana ISO e leitura antiga de positivos). Rode o ETL."
         )
+        q.atualizacao.append(q.motivos[-1])
 
     colunas = ["epi_year", "epi_week", "target", "tests", "positives"]
     df = pd.read_csv(p, usecols=colunas, low_memory=False, encoding="utf-8-sig")
@@ -79,6 +81,7 @@ def avaliar(outdir: Path | str, hoje: Optional[date] = None) -> Qualidade:
             f"GAL atrasado: última semana com exames é a {format_se(*ultima)}, "
             f"{atraso} semanas antes da esperada ({format_se(*esperada)})."
         )
+        q.atualizacao.append(q.motivos[-1])
 
     corte = inicio_se(*ultima).toordinal() - 7 * (JANELA_SE - 1)
     dias = {se: inicio_se(*se).toordinal() for se in ses}

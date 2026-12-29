@@ -300,6 +300,13 @@ TARGET_PATTERNS = [
     (r"RUBEOLA", "rubeola"),
     (r"FEBRE AMARELA", "febre_amarela"),
     (r"OROPOUCHE", "oropouche"),
+    (r"HEPATITE", "hepatite"),
+    (r"\bHIV\b|\bAIDS\b", "hiv"),
+    (r"SIFILIS", "sifilis"),
+    (r"HANSEN", "hanseniase"),
+    (r"LEISHMAN", "leishmaniose"),
+    (r"CHAGAS", "chagas"),
+    (r"MALARIA", "malaria"),
 ]
 
 def infer_target_from_text(*texts):
